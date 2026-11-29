@@ -33,11 +33,11 @@ test("another program's code is never read as a venue or Minute error (Duel 6058
   }
 });
 
-test('the venue errors added with NV3 are shown in plain words, with the right retry class', () => {
+test('the venue errors added by the venue upgrade are shown in plain words, with the right retry class', () => {
   const a = refusalOf(err(6394), failed(PROGRAM_ID, 6394));
   assert.equal(a.code, 'ClassicTermsUnavailable');
   assert.equal(a.retryable, false); // clears only when the venue's settings change
-  assert.ok(a.message.includes('6394') && a.message.includes('Nothing was sent'));
+  assert.ok(a.message.includes('6394') && a.message.includes('Your stake did not move'));
   assert.ok(!/authority|FeeTermsTable|FEE_TERMS_ON/.test(a.message));
   const b = refusalOf(err(6395), failed(PROGRAM_ID, 6395));
   assert.equal(b.code, 'SideCoverCapReached');

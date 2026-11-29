@@ -74,8 +74,8 @@ The wallet needs SOL for fees and rent (0.01 SOL is enough to start) and USDC fo
 - Two refusals a trader can meet, in plain words in `message`: `ClassicTermsUnavailable` (6394), a Minute round on a
   market whose round terms are not set on the venue (`retryable` is false: use another market or try later); and
   `SideCoverCapReached` (6395), a side of the market that is full for the size of the pool (`retryable` is true: take
-  the other side, use a smaller stake or a nearer target, or try again later). A refused transaction sends nothing,
-  and the stake of an order already placed comes back when the order times out.
+  the other side, use a smaller stake or a nearer target, or try again later). A refused transaction moves no stake (it may cost the network
+  fee), and the stake of an order already placed comes back when the order times out.
 
 Every `open`, from the CLI, an agent or the bot, passes the same risk limits. Amounts in the output
 are USDC with 6 decimals; ids are text.

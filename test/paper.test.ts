@@ -40,7 +40,7 @@ test('a Minute round also pays Minute\'s own fees', () => {
   assert.equal(payoutAt(t, 100, 'userExpiry'), 911_988n);
 });
 
-test('a classic Minute round freezes the market\'s classic slot when the market names one (NV1); a Knockout open does not', () => {
+test('a classic Minute round freezes the market\'s classic slot when the market names one (the venue upgrade); a Knockout open does not', () => {
   const v = venue();
   const classic = { ...TERMS, winBps: 250, lossBps: 1200, writtenAt: 2n, feeShape: 1 };
   const named = { ...v, market: { ...v.market, classicRegs: 2 }, feeTable: { ...v.feeTable!, entries: [TERMS, classic] } } as typeof v;
@@ -50,13 +50,13 @@ test('a classic Minute round freezes the market\'s classic slot when the market 
   assert.equal(termsFor(v, 'minute', 'long', 1_000_000n, 0, 0).feeTerms?.winBps, 400);
 });
 
-test('a classic Minute round whose classic slot cannot be frozen is refused, not priced on the ordinary terms (NV3)', () => {
+test('a classic Minute round whose classic slot cannot be frozen is refused, not priced on the ordinary terms (the venue upgrade)', () => {
   const v = venue();
   const classic = { ...TERMS, winBps: 250, lossBps: 1200, writtenAt: 2n, feeShape: 1 };
   const base = { ...v.market, classicRegs: 2 };
   // The slot is the market's own current slot (1): the venue refuses with ClassicTermsUnavailable.
   const onCur = { ...v, market: { ...base, classicRegs: 1 }, feeTable: { ...v.feeTable!, entries: [TERMS, classic] } } as typeof v;
-  assert.throws(() => termsFor(onCur, 'minute', 'long', 1_000_000n, 0, 0), (e: Refusal) => e.code === 'ClassicTermsUnavailable' && !e.retryable && /Nothing was sent/.test(e.message));
+  assert.throws(() => termsFor(onCur, 'minute', 'long', 1_000_000n, 0, 0), (e: Refusal) => e.code === 'ClassicTermsUnavailable' && !e.retryable && /Your stake did not move/.test(e.message));
   // The fee terms are off: the same refusal.
   const off = { ...v, config: { ...v.config, mode: v.config.mode & ~MODE_FEE_TERMS_ON }, market: base, feeTable: { ...v.feeTable!, entries: [TERMS, classic] } } as typeof v;
   assert.throws(() => termsFor(off, 'minute', 'long', 1_000_000n, 0, 0), (e: Refusal) => e.code === 'ClassicTermsUnavailable');

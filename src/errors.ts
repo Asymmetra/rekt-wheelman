@@ -25,9 +25,9 @@ export class Refusal extends Error {
  */
 export const PLAIN_VENUE: Record<string, string> = {
   ClassicTermsUnavailable:
-    'this market cannot take a Minute round right now: its round terms are not set on the venue. Nothing was sent. Use another market, or try again later.',
+    'this market cannot take a Minute round right now: its round terms are not set on the venue. Your stake did not move. Use another market, or try again later.',
   SideCoverCapReached:
-    'this side of the market is full for the size of the pool right now. Nothing was sent; a stake in an order that was already placed comes back when the order times out. Take the other side, use a smaller stake or a nearer target, or try again later.',
+    'this side of the market is full for the size of the pool right now. Your stake did not move; the stake of an order that was already placed comes back when the order times out. Take the other side, use a smaller stake or a nearer target, or try again later.',
 };
 
 export type Envelope = { ok: true; data: unknown } | { ok: false; error: { category: Category; code: string; message: string; retryable: boolean } };
