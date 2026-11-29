@@ -19,6 +19,17 @@ export class Refusal extends Error {
   }
 }
 
+/**
+ * Plain words for venue refusals a person meets in ordinary use, keyed by the SDK's error name. They replace the
+ * catalogue's operator-facing `fix` text; the name and the code stay in the message so a report can quote them.
+ */
+export const PLAIN_VENUE: Record<string, string> = {
+  ClassicTermsUnavailable:
+    'this market cannot take a Minute round right now: its round terms are not set on the venue. Your stake did not move. Use another market, or try again later.',
+  SideCoverCapReached:
+    'this side of the market is full for the size of the pool right now. Your stake did not move; the stake of an order that was already placed comes back when the order times out. Take the other side, use a smaller stake or a nearer target, or try again later.',
+};
+
 export type Envelope = { ok: true; data: unknown } | { ok: false; error: { category: Category; code: string; message: string; retryable: boolean } };
 
 export function envelopeOf(e: unknown): Envelope {
