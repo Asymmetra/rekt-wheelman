@@ -5,7 +5,7 @@ Knockout and Minute. You run it on your own machine, with your own wallet and yo
 It uses the Rekt SDK, `@rekt-trading/1000x` from npm, for both games, and it sends nothing the risk
 limits have not allowed.
 
-**Status: 1.1.0, on mainnet.** Install it from npm as `@rekt-trading/wheelman`, or run it from a clone of this repository.
+**Status: 1.1.1, on mainnet.** Install it from npm as `@rekt-trading/wheelman`, or run it from a clone of this repository.
 
 - Documentation: <https://docs.rekt.money>
 - Contact: support@asymmetra.xyz
@@ -71,6 +71,11 @@ The wallet needs SOL for fees and rent (0.01 SOL is enough to start) and USDC fo
 - A refusal's `code` is read against **the program that failed** (the first `failed` line of the logs, else the
   instruction the error names), never by its number alone: the venue, Minute and the games programs reuse the same
   numbers. A code of another program is `PROGRAM_ERROR_<n>`, with the program id in `message`.
+- Two refusals a trader can meet, in plain words in `message`: `ClassicTermsUnavailable` (6394), a Minute round on a
+  market whose round terms are not set on the venue (`retryable` is false: use another market or try later); and
+  `SideCoverCapReached` (6395), a side of the market that is full for the size of the pool (`retryable` is true: take
+  the other side, use a smaller stake or a nearer target, or try again later). A refused transaction sends nothing,
+  and the stake of an order already placed comes back when the order times out.
 
 Every `open`, from the CLI, an agent or the bot, passes the same risk limits. Amounts in the output
 are USDC with 6 decimals; ids are text.
@@ -293,6 +298,9 @@ you run Wheelman, with your own wallet; nobody hosts it for you.
 
 ## Changes
 
+- **1.1.1:** works with `@rekt-trading/1000x` 0.10.0, which matches the upgraded venue. A Minute round on a market whose
+  classic terms the venue cannot freeze is refused in paper mode as it is on chain (`ClassicTermsUnavailable`, 6394),
+  and 6394 and `SideCoverCapReached` (6395) are reported in plain words.
 - **1.1.0:** works with `@rekt-trading/1000x` 0.9.0, which matches the upgraded venue. `--referrer <wallet>` on `open`
   and `session start` links the owner to a referrer in the same transaction when the owner has no link yet.
 - **1.0.5:** works with `@rekt-trading/1000x` 0.8.2: paper mode takes a classic Minute round's terms from the SDK's

@@ -12,7 +12,7 @@ import {
 } from '@rekt-trading/1000x';
 import { decodeMinuteConfig, minuteConfigPda, type MinuteConfigView } from '@rekt-trading/1000x'; // Minute's API ships in the same package
 import { CLOCK, type Rpc } from './rpc.ts';
-import { Refusal } from './errors.ts';
+import { PLAIN_VENUE, Refusal } from './errors.ts';
 import { log } from './journal.ts';
 import type { Tick } from './prices.ts';
 import { usd, type Book } from './risk.ts';
@@ -79,6 +79,11 @@ export function termsFor(v: Venue, game: Game, side: Side, total: bigint, takePr
   // A classic Minute round freezes the market's classic slot where the venue would (the SDK's Minute open carries the
   // fee-terms table writable); a Knockout open freezes the ordinary terms.
   const fee = openFeeTerms(v.config, v.market, v.feeTable, m !== null ? { tier: m.params.tier } : undefined);
+  // The venue refuses a classic Minute round whose classic terms cannot be frozen (no fallback to the ordinary terms),
+  // so a paper round is refused the same way instead of being priced on terms the chain would not give.
+  if (fee.kind === 'refused' && fee.error === 'ClassicTermsUnavailable') {
+    throw new Refusal('venue', fee.error, `${fee.error} (6394): ${PLAIN_VENUE[fee.error]}`, false, 600_000);
+  }
   // An open under fee terms freezes the terms' loss rate as its exit-fee bound; otherwise the market's
   // rate, or the venue's. (The program's rule; the SDK has no builder for an open's engine position.)
   const exitFeeBps = fee.kind === 'terms' ? BigInt(fee.entry.lossBps) : exitFeeBpsFor(BigInt(v.market.exitFeeBps), p.exitFeeBps);

@@ -33,6 +33,21 @@ test("another program's code is never read as a venue or Minute error (Duel 6058
   }
 });
 
+test('the venue errors added with NV3 are shown in plain words, with the right retry class', () => {
+  const a = refusalOf(err(6394), failed(PROGRAM_ID, 6394));
+  assert.equal(a.code, 'ClassicTermsUnavailable');
+  assert.equal(a.retryable, false); // clears only when the venue's settings change
+  assert.ok(a.message.includes('6394') && a.message.includes('Nothing was sent'));
+  assert.ok(!/authority|FeeTermsTable|FEE_TERMS_ON/.test(a.message));
+  const b = refusalOf(err(6395), failed(PROGRAM_ID, 6395));
+  assert.equal(b.code, 'SideCoverCapReached');
+  assert.equal(b.retryable, true); // clears when the side settles or the pool grows
+  assert.ok(b.message.includes('6395') && b.message.includes('other side'));
+  // Raised inside Minute's call of the venue: the venue's table names it, not Minute's.
+  const logs = [`Program ${MINUTE_PROGRAM_ID} invoke [1]`, `Program ${PROGRAM_ID} invoke [2]`, `Program ${PROGRAM_ID} failed: custom program error: 0x18fb`, `Program ${MINUTE_PROGRAM_ID} failed: custom program error: 0x18fb`];
+  assert.equal(refusalOf(err(6395), logs).code, 'SideCoverCapReached');
+});
+
 test('with no failing line, the instruction the error names gives the program', () => {
   const programs = ['ComputeBudget111111111111111111111111111111', 'ComputeBudget111111111111111111111111111111', PROGRAM_ID];
   assert.equal(refusalOf({ InstructionError: [2, { Custom: 6057 }] }, [], programs).code, errorForCode(6057)!.name);

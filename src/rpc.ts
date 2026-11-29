@@ -11,7 +11,7 @@ import {
   type Confirmation,
 } from '@rekt-trading/1000x';
 import type { Config } from './config.ts';
-import { Refusal } from './errors.ts';
+import { PLAIN_VENUE, Refusal } from './errors.ts';
 import { hostOf, log, redact } from './journal.ts';
 
 /** The Clock sysvar: slot and unix time in the same read as the accounts. */
@@ -282,7 +282,7 @@ export function refusalOf(err: unknown, logs: string[], programs: string[] = [])
     const v = errorForCode(code);
     if (v === null) return new Refusal('venue', `ERROR_${code}`, `the venue refused with code ${code}, which this SDK does not know: update it`, false);
     const retryable = v.retryable === 'immediately' || v.retryable === 'after-state-changes';
-    return new Refusal('venue', v.name, `${v.name} (${code}): ${v.fix}`, retryable, WAIT[v.retryable] ?? 60_000);
+    return new Refusal('venue', v.name, `${v.name} (${code}): ${PLAIN_VENUE[v.name] ?? v.fix}`, retryable, WAIT[v.retryable] ?? 60_000);
   }
   if (program !== null) {
     // Another program (a game, a token extension, a guard): its codes are its own. Name it; do not guess.
