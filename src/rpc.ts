@@ -20,6 +20,8 @@ export const CLOCK = new PublicKey('SysvarC1ock11111111111111111111111111111111'
 
 const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 const ATTEMPTS = 5;
+/** An endpoint that takes a request and never answers is as dead as one that refuses it. */
+const ATTEMPT_MS = 10_000;
 
 /**
  * An endpoint that failed 5 times. Retryable: every READ is. A failed send is not proof that nothing was sent (the endpoint
@@ -60,7 +62,7 @@ function bucket(perSecond: number): () => Promise<void> {
  * waits and tries again, 5 times, then the standby takes over for 60 s; then the bot stops loudly.
  * The primary and the standby are never used at the same time.
  */
-export function gatedFetch(primary: string, standby: string | null, perSecond: number, fetcher: typeof fetch = fetch, pause = sleep) {
+export function gatedFetch(primary: string, standby: string | null, perSecond: number, fetcher: typeof fetch = fetch, pause = sleep, attemptMs = ATTEMPT_MS) {
   const take = bucket(perSecond);
   let primaryDownUntil = 0;
   return async (_input: unknown, init?: RequestInit): Promise<Response> => {
@@ -70,7 +72,7 @@ export function gatedFetch(primary: string, standby: string | null, perSecond: n
       for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
         await take();
         try {
-          const res = await fetcher(url, init);
+          const res = await fetcher(url, { ...init, signal: AbortSignal.timeout(attemptMs) });
           const body = await res.text();
           if (res.status !== 429 && res.status < 500 && !/"code"\s*:\s*-32005/.test(body)) {
             return new Response(body, { status: res.status, headers: { 'content-type': 'application/json' } });
@@ -262,6 +264,7 @@ export async function transact(s: Sender, bundle: Bundle, send: boolean): Promis
   const note = { signature, lastValidBlockHeight: hash.lastValidBlockHeight, at: Date.now() };
   if (notes !== null && !notes.put(note)) throw unconfirmed(notes.get()?.signature ?? 'another open', ' (an earlier open)');
   blockhashes.delete(s.rpc);
+  if (s.turn !== null) s.turn.sent = signature;
   const out = await byDeadline(s.turn, sendAndConfirm(s.rpc, tx, signature, hash.lastValidBlockHeight, s.turn === null ? 150_000 : Math.max(0, s.turn.deadline - Date.now())));
   if (out === null) throw unconfirmed(signature);
   // An open's note goes when the chain has spoken and the caller is there to read it. Kept, it only costs the next open a question.

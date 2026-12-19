@@ -123,7 +123,7 @@ and holds no model key.
   Processes on different machines do not see each other's file, and two processes of one wallet can each read the
   open-position limit before the other's open lands: trade one wallet from one process.
 - **The MCP server answers an open in about 45 s.** It runs opens one after the other, and it sends nothing for a call
-  that was cancelled or is past that time (`TOO_LATE`, nothing was sent). An argument with a wrong type or an unknown
+  that was cancelled, that is past that time, or whose client closed the connection (`TOO_LATE`: for an open, nothing was sent). An argument with a wrong type or an unknown
   name is refused (`BAD_ARGUMENT`).
 - **The venue closes positions.** A position ends at its barrier (the stake is gone), at its
   take-profit, at its timer, or after a close request. The venue's keepers send every close. A

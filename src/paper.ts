@@ -237,11 +237,11 @@ export class Paper implements Broker {
       const ids = this.place(intents, now);
       for (const { kind, ...i } of intents) log('paper-intent', { intent: kind, ...i, ...('stake' in i ? { stake: usd(i.stake) } : {}) });
       if (ids.length > 0) log('paper-open', { ids });
-      return { open: 0, close: 0 };
+      return { open: 0, closes: new Map() };
     } catch (e) {
       if (!(e instanceof Refusal)) throw e;
       log('refused', { code: e.code, message: e.message });
-      return { open: now + e.waitMs, close: 0 };
+      return { open: now + e.waitMs, closes: new Map() };
     }
   }
 

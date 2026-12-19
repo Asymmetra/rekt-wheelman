@@ -7,7 +7,7 @@ import * as cmd from './commands.ts';
 import { MARKETS, parseConfig } from './config.ts';
 import { Refusal, envelopeOf, toJson, type Envelope } from './errors.ts';
 import { redact } from './journal.ts';
-import { maySend, type Turn } from './opens.ts';
+import { maySend, unconfirmed, type Turn } from './opens.ts';
 
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
@@ -36,6 +36,8 @@ interface Tool {
 
 /** An MCP client stops waiting for a tool after about a minute, and the agent then asks again: answer before that. */
 export const ANSWER_MS = 45_000;
+/** `transact` knows more and answers at the deadline itself; this much later the server answers for it. */
+const GRACE_MS = 1000;
 
 /**
  * The arguments against the tool's own schema. A flag with the wrong type or name must not pass as "not given": `dry_run: "true"`
@@ -115,7 +117,7 @@ function toolsFor(ctx: cmd.Ctx, mode: Mode): Tool[] {
   return session ? [...READ, ...trading('live')] : READ;
 }
 
-export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream }): Promise<void> {
+export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream; answerMs?: number }): Promise<void> {
   const output = o.output ?? process.stdout;
   const tools = toolsFor(ctx, o.mode);
   const send = (message: unknown) => output.write(`${redact(toJson(message))}\n`);
@@ -124,7 +126,7 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
   const turns = new Map<string | number, Turn>();
   let lastOpen: Promise<unknown> = Promise.resolve();
 
-  const run = (tool: Tool, raw: unknown, turn: Turn): Promise<unknown> => {
+  const run = async (tool: Tool, raw: unknown, turn: Turn): Promise<unknown> => {
     const a = checked(tool, raw);
     if (!tool.opens) return tool.run(ctx, a, turn);
     const open = async () => {
@@ -134,6 +136,21 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
     const mine = lastOpen.then(open, open);
     lastOpen = mine;
     return mine;
+  };
+
+  /** The result, or after the deadline what is known without it: the work may hang on an endpoint, the answer may not. */
+  const inTime = (tool: Tool, work: Promise<unknown>, turn: Turn): Promise<unknown> => {
+    work.catch(() => undefined);
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, no) => {
+      timer = setTimeout(() => {
+        if (turn.sent !== null) return no(unconfirmed(turn.sent));
+        if (tool.annotations.readOnlyHint) return no(new Refusal('rpc', 'TOO_LATE', 'the endpoint did not answer in time', true));
+        if (tool.opens) return no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time, so nothing was sent', true));
+        no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time: the close may still go out, and asking for it again is safe', true));
+      }, turn.deadline - Date.now() + GRACE_MS);
+    });
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
   };
 
   const answer = async (m: { id?: string | number; method?: string; params?: Record<string, unknown> }) => {
@@ -160,15 +177,19 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
       case 'tools/call': {
         const tool = tools.find((t) => t.name === m.params?.name);
         if (tool === undefined) return fail(-32602, `unknown tool ${String(m.params?.name)}`);
+        // Without an id of its own a call cannot be answered or cancelled, so it must not trade.
+        if (m.id === undefined) return;
+        if (typeof m.id !== 'string' && typeof m.id !== 'number') return fail(-32600, 'the request id must be a string or a number');
+        if (turns.has(m.id)) return fail(-32600, 'a request with this id is still running');
         let out: Envelope;
-        const turn: Turn = { deadline: Date.now() + ANSWER_MS, state: 'waiting' };
-        if (m.id !== undefined) turns.set(m.id, turn);
+        const turn: Turn = { deadline: Date.now() + (o.answerMs ?? ANSWER_MS), state: 'waiting', sent: null };
+        turns.set(m.id, turn);
         try {
-          out = { ok: true, data: await run(tool, m.params?.arguments, turn) };
+          out = { ok: true, data: await inTime(tool, run(tool, m.params?.arguments, turn), turn) };
         } catch (e) {
           out = envelopeOf(e instanceof Error || e instanceof Refusal ? e : new Error(String(e)));
         }
-        if (m.id !== undefined) turns.delete(m.id);
+        turns.delete(m.id);
         if (turn.state === 'cancelled') return; // the client asked for no answer
         return reply({ content: [{ type: 'text', text: toJson(out) }], isError: !out.ok });
       }
@@ -186,10 +207,14 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
       send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
       continue;
     }
+    if (typeof m !== 'object' || m === null || Array.isArray(m)) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'a message must be one JSON object' } });
+      continue;
+    }
     // A notification (no id) gets no answer; requests are answered as they finish.
     pending.push(answer(m).then(() => undefined));
   }
-  // The client closed its end: it may never read what is still running, so those opens keep their note.
+  // The client closed its end: an open not sent yet stays unsent, and one already sent keeps its note.
   for (const t of turns.values()) if (t.state === 'waiting') t.state = 'left';
   await Promise.all(pending);
 }

@@ -143,13 +143,14 @@ export async function sessionStart(
 }
 
 /**
- * What the key may still spend, in USDC base units; null with no session. Two limits hold at once, the venue's window budget and
- * the wallet's approval (the allowance), so it is the lower one; and a session in any state but active spends nothing.
+ * What this key can spend now, in USDC base units; null with no session. Three limits hold at once, so it is the lowest: the
+ * venue's window budget, the wallet's approval (the allowance) and the wallet's USDC. A session in any state but active, or one
+ * that belongs to another key, gives this key nothing.
  */
-export function spendable(s: Pick<SessionStanding, 'kind' | 'session' | 'token'>): bigint | null {
+export function spendable(s: Pick<SessionStanding, 'kind' | 'session' | 'token'>, walletUsdc: bigint, keyMatches: boolean | null): bigint | null {
   if (s.session === null) return null;
-  if (s.kind !== 'active') return 0n;
-  return s.session.remaining < s.token.allowance ? s.session.remaining : s.token.allowance;
+  if (s.kind !== 'active' || keyMatches === false) return 0n;
+  return [s.session.remaining, s.token.allowance, walletUsdc].reduce((a, b) => (b < a ? b : a));
 }
 
 /** Where a session stands, from the chain. */
@@ -158,11 +159,12 @@ export async function sessionStatus(rpc: Rpc, owner: PublicKey, key: PublicKey |
   const delegate = d === null ? null : decodeTradeDelegate(new Uint8Array(d.data));
   const nowUnix = Buffer.from(k!.data).readBigInt64LE(32);
   const s = sessionStanding({ delegate, tokenAccount: t === null ? null : new Uint8Array(t.data), nowUnix });
+  const keyMatches = key === null || delegate === null ? null : toBase58(delegate.delegate) === key.toBase58();
   return {
     state: s.kind, action: s.action, headline: s.headline,
     session: delegate === null ? null : toBase58(delegate.delegate),
-    keyMatches: key === null || delegate === null ? null : toBase58(delegate.delegate) === key.toBase58(),
-    remaining: spendable(s), expiresInS: s.session?.expiresInS ?? null,
+    keyMatches,
+    remaining: spendable(s, tokenAmount(t?.data), keyMatches), expiresInS: s.session?.expiresInS ?? null,
     keySol: key === null ? null : (w?.lamports ?? 0) / 1e9,
   };
 }

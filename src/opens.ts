@@ -1,6 +1,6 @@
 // One open at a time, and what became of it. An open is written down before it is sent; the note goes only when the chain has
 // said how it ended AND the caller has that answer. Everything that decides "is it safe to open again" is in this file.
-import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PublicKey } from '@solana/web3.js';
 import { Refusal } from './errors.ts';
@@ -26,11 +26,11 @@ export interface OpenNotes {
 export function openNotes(dir: string, owner: PublicKey): OpenNotes {
   const file = join(dir, `open-${owner.toBase58()}.json`);
   const get = (): OpenNote | null => {
-    if (!existsSync(file)) return null;
     try {
       const n = JSON.parse(readFileSync(file, 'utf8')) as OpenNote;
       if (typeof n.signature === 'string' && Number.isSafeInteger(n.lastValidBlockHeight) && Number.isSafeInteger(n.at)) return n;
-    } catch {
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
       // refused below: an open may be out there, and this file was the only note of it
     }
     throw new Refusal('send', 'PENDING_UNREADABLE', `${file} cannot be read: check your positions, then delete it`);
@@ -115,8 +115,11 @@ export interface SendFacts {
 export interface Turn {
   /** When the caller stops waiting, in ms. */
   deadline: number;
-  /** `left`: the caller may not read the answer. `cancelled`: it also told us to stop. */
+  /** `left`: the client closed its end. `cancelled`: it took this one request back. */
   state: 'waiting' | 'left' | 'cancelled';
+  /** The transaction that left for it, so that a late answer can say if there is one. */
+  sent: string | null;
 }
-export const maySend = (t: Turn | null, now = Date.now()): boolean => t === null || (t.state !== 'cancelled' && now < t.deadline);
-export const isRead = (t: Turn | null, now = Date.now()): boolean => t === null || (t.state === 'waiting' && now < t.deadline);
+export const maySend = (t: Turn | null, now = Date.now()): boolean => t === null || (t.state === 'waiting' && now < t.deadline);
+/** Is the caller still there to read the answer? The same question, asked after the send. */
+export const isRead = maySend;

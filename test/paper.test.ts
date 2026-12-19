@@ -138,11 +138,11 @@ test('the daily loss stop holds in a paper run', async (t) => {
   assert.equal(paper.closed.length + paper.open.length, 1, 'nothing opened after the stop');
 });
 
-test('a refused open holds later opens, never a close', async () => {
+test('a refused open holds later opens and no close; a held close holds no other', async () => {
   const sent: [string, number][] = [];
   let t = 0;
   const open = { kind: 'open', side: 'long', stake: 1_000_000n, takeProfitX: 0, timerS: 0 } as const;
-  const strategy = { onTick: () => (t++ === 0 ? [open] : [open, { kind: 'close', id: '1' }]) };
+  const strategy = { onTick: () => (t++ === 0 ? [open] : [open, { kind: 'close', id: '1' }, { kind: 'close', id: '2' }]) };
   const source = { markets: ['BTC'], latest: async () => ({}), ticks: async function* () { for (let i = 0; i < 5; i++) yield { market: 'BTC', price: 100, time: 1_000_000 + i * 1000 }; } };
   await trade({
     market: 'BTC', strategy: strategy as never, params: {}, source: source as never, signal: new AbortController().signal,
@@ -150,9 +150,8 @@ test('a refused open holds later opens, never a close', async () => {
     broker: {
       onTick: async () => 0n, positions: () => [], beforeAct: async () => {},
       book: () => ({ open: 0, atStake: 0n, free: 10_000_000n, held: 0n, todayPnl: 0n, sol: 1 }),
-      execute: async (intents, now) => { for (const i of intents) sent.push([i.kind, now - 1_000_000]); return { open: now + 600_000, close: 0 }; },
+      execute: async (intents, now) => { for (const i of intents) sent.push([i.kind === 'close' ? `close ${i.id}` : i.kind, now - 1_000_000]); return { open: now + 600_000, closes: new Map(intents.some((i) => i.kind === 'open') ? [['2', now + 3000]] : []) }; },
     },
   });
-  assert.deepEqual(sent.slice(0, 3), [['open', 0], ['close', 1000], ['close', 2000]]);
-  assert.equal(sent.filter(([k]) => k === 'open').length, 1);
+  assert.deepEqual(sent, [['open', 0], ['close 1', 1000], ['close 1', 2000], ['close 1', 3000], ['close 2', 3000], ['close 1', 4000], ['close 2', 4000]]);
 });

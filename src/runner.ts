@@ -22,11 +22,16 @@ export interface Broker {
   execute(intents: Intent[], now: number): Promise<Hold>;
 }
 
-/** Until when (in ms) no open and no close is sent; 0 is none. Apart, so a refused open never holds a close. */
+/**
+ * Until when (in ms) nothing is sent again: opens together, closes by position id. A refused open never holds a close, and a
+ * close refused for one position never holds another's.
+ */
 export interface Hold {
   open: number;
-  close: number;
+  closes: Map<string, number>;
 }
+/** A close is tried again at least this often: holding one back can only cost its owner. */
+const CLOSE_HOLD_MS = 30_000;
 
 /** The slow read that backs up the stream: the bot reads its accounts at least this often. */
 const POLL_MS = 30_000;
@@ -41,7 +46,7 @@ export async function trade(o: {
   const lastRefusal = new Map<string, number>();
   let todayPnl = o.todayPnl ?? 0n;
   let lastEval = 0;
-  const hold: Hold = { open: 0, close: 0 };
+  const hold: Hold = { open: 0, closes: new Map() };
   let day: number | null = null;
   for await (const tick of o.source.ticks([o.market], o.signal)) {
     if (tick.market !== o.market) continue;
@@ -61,7 +66,7 @@ export async function trade(o: {
       priceAgo: (s) => history.priceAgo(tick.time, s), range: (s) => history.range(tick.time, s),
       positions: o.broker.positions(), params: o.params, memory,
     };
-    const intents = o.strategy.onTick(ctx).filter((i) => tick.time >= (i.kind === 'close' ? hold.close : hold.open));
+    const intents = o.strategy.onTick(ctx).filter((i) => tick.time >= (i.kind === 'close' ? (hold.closes.get(i.id) ?? 0) : hold.open));
     if (intents.length === 0) continue;
 
     await o.broker.beforeAct();
@@ -74,7 +79,7 @@ export async function trade(o: {
     if (verdict.allowed.length > 0) {
       const h = await o.broker.execute(verdict.allowed, tick.time);
       hold.open = Math.max(hold.open, h.open);
-      hold.close = Math.max(hold.close, h.close);
+      for (const [id, until] of h.closes) hold.closes.set(id, until);
     }
   }
 }
@@ -127,15 +132,16 @@ export class Live implements Broker {
   }
 
   async execute(intents: Intent[], now: number): Promise<Hold> {
-    const hold: Hold = { open: 0, close: 0 };
+    const hold: Hold = { open: 0, closes: new Map() };
     for (const batch of batches(intents)) {
       try {
         log('sent', { ...(await sendBatch(this.h, this.market, batch)) });
       } catch (e) {
         if (!(e instanceof Refusal)) throw e;
         log('refused', { category: e.category, code: e.code, message: e.message, retryable: e.retryable });
-        const kind = batch[0]!.kind === 'close' ? 'close' : 'open';
-        hold[kind] = Math.max(hold[kind], now + e.waitMs);
+        const first = batch[0]!;
+        if (first.kind === 'close') hold.closes.set(first.id, now + Math.min(e.waitMs, CLOSE_HOLD_MS));
+        else hold.open = Math.max(hold.open, now + e.waitMs);
       }
     }
     this.dirty = true;

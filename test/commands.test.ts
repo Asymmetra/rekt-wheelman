@@ -129,11 +129,12 @@ test('an agent trades only with a session key, never with the owner\'s key', asy
 });
 
 test('what a session may still spend is the lower of its window and the allowance, and nothing when it is not active', () => {
-  const at = (kind: string, remaining: bigint, allowance: bigint) => spendable({ kind, session: { remaining }, token: { allowance } } as never);
+  const at = (kind: string, remaining: bigint, allowance: bigint, wallet = 10n ** 12n, matches: boolean | null = true) => spendable({ kind, session: { remaining }, token: { allowance } } as never, wallet, matches);
   assert.equal(at('active', 1_000_000_000n, 5_000_000n), 5_000_000n);
   assert.equal(at('active', 2_000_000n, 5_000_000n), 2_000_000n);
   for (const kind of ['expired-approval-live', 'expired', 'displaced', 'allowance-exhausted']) assert.equal(at(kind, 1_000_000_000n, 5_000_000n), 0n, kind);
-  assert.equal(spendable({ kind: 'none', session: null, token: { allowance: 0n } } as never), null);
+  assert.deepEqual([at('active', 5n, 9n, 3n), at('active', 5n, 9n, 100n, false), at('active', 5n, 9n, 100n, null)], [3n, 0n, 5n], 'the wallet is a limit too, and another key has nothing');
+  assert.equal(spendable({ kind: 'none', session: null, token: { allowance: 0n } } as never, 9n, null), null);
 });
 
 test('session start, status and end', async () => {

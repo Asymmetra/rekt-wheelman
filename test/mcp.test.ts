@@ -37,6 +37,12 @@ async function talk(ctx: Ctx, mode: Mode, requests: unknown[]): Promise<Map<unkn
   output.on('data', (d) => (out += d));
   const done = serve(ctx, { mode, input, output });
   for (const r of requests) input.write(`${typeof r === 'string' ? r : JSON.stringify(r)}\n`);
+  // Stay until every request is answered: an open whose client is gone is not sent.
+  const due = requests.filter((r) => typeof r === 'string' || (r as { id?: unknown }).id !== undefined).length;
+  for (let i = 0; out.split('\n').length - 1 < due; i++) {
+    assert.ok(i < 2000, 'no answer in 10 s');
+    await new Promise((r) => setTimeout(r, 5));
+  }
   input.end();
   await done;
   const answers = out.trim().split('\n').map((l) => JSON.parse(l) as { id: unknown });
@@ -177,7 +183,7 @@ test('a wrong type, an unknown name or a missing argument is refused before anyt
 });
 
 /** A live server whose opens go through the real `transact`; `stall` holds the first simulation. */
-async function slowServer() {
+async function slowServer(answerMs?: number) {
   const ctx = await ctxWith(LIVE);
   const x = { sent: 0, sims: 0, running: 0, most: 0, release: () => {} };
   const held = new Promise<void>((r) => (x.release = r));
@@ -203,7 +209,7 @@ async function slowServer() {
   const output = new PassThrough();
   const out: string[] = [];
   output.on('data', (d) => out.push(...String(d).trim().split('\n')));
-  const done = serve(ctx, { mode: 'live', input, output });
+  const done = serve(ctx, { mode: 'live', input, output, answerMs });
   const write = (m: unknown) => input.write(`${JSON.stringify(m)}\n`);
   const until = async (f: () => boolean) => {
     for (let i = 0; !f(); i++) {
@@ -211,7 +217,7 @@ async function slowServer() {
       await new Promise((r) => setTimeout(r, 5));
     }
   };
-  return { x, write, until, end: async () => { input.end(); await done; return new Map(out.map((l) => JSON.parse(l) as any).map((a) => [a.id, a])); } };
+  return { x, write, until, out, leave: () => input.end(), end: async () => { input.end(); await done; return new Map(out.map((l) => JSON.parse(l) as any).map((a) => [a.id, a])); } };
 }
 
 test('a client that gives up on an open and asks again gets one position', async () => {
@@ -240,6 +246,50 @@ test('opens run one after the other, and one queued behind them is dropped when 
   assert.equal(s.x.most, 1);
   assert.deepEqual([s.x.sent, a.has(2)], [2, false]);
   assert.equal(envelope(a.get(3)).ok, true);
+});
+
+test('an endpoint that hangs: every call is answered in time, and nothing is sent later', async () => {
+  const s = await slowServer(100);
+  s.write(call(1, 'open', OPEN));
+  await s.until(() => s.x.sims === 1);
+  s.write(call(2, 'open', OPEN));
+  s.write(call(3, 'positions'));
+  await s.until(() => s.out.length === 3);
+  s.x.release();
+  const a = await s.end();
+  for (const id of [1, 2]) assert.deepEqual([envelope(a.get(id)).error.code, envelope(a.get(id)).error.retryable], ['TOO_LATE', true]);
+  assert.equal(envelope(a.get(3)).ok, true);
+  assert.equal(s.x.sent, 0);
+});
+
+test('an open not sent yet stays unsent when the client closes its end', async () => {
+  const s = await slowServer();
+  s.write(call(1, 'open', OPEN));
+  await s.until(() => s.x.sims === 1);
+  s.leave();
+  await new Promise((r) => setTimeout(r, 30));
+  s.x.release();
+  await s.end();
+  assert.equal(s.x.sent, 0);
+});
+
+test('a call without an id, with a used id or with a strange one does not run; a message that is no object is refused', async () => {
+  const s = await slowServer();
+  const bare = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'open', arguments: OPEN } };
+  s.write(bare);
+  for (const m of [null, 5, [call(8, 'open', OPEN)], { ...bare, id: null }, { ...bare, id: {} }]) s.write(m);
+  await s.until(() => s.out.length === 5);
+  assert.equal(s.x.sims, 0);
+  for (const l of s.out) assert.equal(JSON.parse(l).error.code, -32600);
+  s.write(call(1, 'open', OPEN));
+  await s.until(() => s.x.sims === 1);
+  s.write(call(1, 'open', OPEN));
+  await s.until(() => s.out.length === 6);
+  assert.match(JSON.parse(s.out[5]!).error.message, /still running/);
+  s.x.release();
+  await s.until(() => s.out.length === 7);
+  await s.end();
+  assert.deepEqual([s.x.sent, s.x.sims], [1, 1]);
 });
 
 test('a server whose first call met a dead endpoint recovers', async () => {

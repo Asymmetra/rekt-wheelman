@@ -1,6 +1,6 @@
 // A send whose answer is lost: never called safe to repeat, written down before it leaves, and settled before the next open.
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -36,7 +36,7 @@ function chain(dir = tempDir('notes-')) {
   const s: Sender = { rpc, payer: key.publicKey, signer: key, maxPriorityFee: 1, tip: null, canSend: true, notes, turn: null };
   return { c, s, dir, notes };
 }
-const turn = (ms = 150, state: Turn['state'] = 'waiting'): Turn => ({ deadline: Date.now() + ms, state });
+const turn = (ms = 150, state: Turn['state'] = 'waiting'): Turn => ({ deadline: Date.now() + ms, state, sent: null });
 /** One request, whose caller waits 150 ms. */
 const go = (s: Sender, b: Bundle, t = turn()) => transact({ ...s, turn: t }, b, true);
 const refusal = async (p: Promise<unknown>): Promise<Refusal> => {
@@ -152,14 +152,14 @@ test('two opens at once, from two processes: one is sent', async () => {
 });
 
 test('no open leaves after its caller stopped waiting or cancelled; a late close still does', async () => {
-  for (const late of ['deadline', 'cancelled'] as const) {
+  for (const late of ['deadline', 'cancelled', 'left'] as const) {
     const { c, s, notes } = chain();
     const t = turn(50);
-    c.simulate = async () => { if (late === 'cancelled') t.state = 'cancelled'; else await wait(80); };
+    c.simulate = async () => { if (late === 'deadline') await wait(80); else t.state = late; };
     const e = await refusal(go(s, bundle(true), t));
     assert.deepEqual([e.code, c.sent.length, notes.get()], ['TOO_LATE', 0, null], late);
     const u = turn(50);
-    c.simulate = async () => { if (late === 'cancelled') u.state = 'cancelled'; else await wait(80); };
+    c.simulate = async () => { if (late === 'deadline') await wait(80); else u.state = late; };
     await refusal(go(s, bundle(false), u));
     assert.equal(c.sent.length, late === 'cancelled' ? 0 : 1, late);
   }
@@ -168,7 +168,10 @@ test('no open leaves after its caller stopped waiting or cancelled; a late close
 test('an open whose caller left keeps its note, so a repeat is told', async () => {
   const { c, s, notes } = chain();
   c.status = () => LANDED;
-  await go(s, bundle(true), turn(5000, 'left'));
+  const t = turn(5000);
+  c.send = () => { t.state = 'left'; return 'ok'; };
+  await go(s, bundle(true), t);
+  assert.equal(t.sent, notes.get()!.signature);
   assert.ok(notes.get() !== null);
   assert.equal((await refusal(go(s, bundle(true)))).code, 'EARLIER_OPEN_LANDED');
 });
@@ -201,6 +204,14 @@ test('a note that cannot be read stops the next open', async () => {
   assert.equal((await refusal(go(x.s, bundle(true)))).code, 'PENDING_UNREADABLE');
   assert.equal(x.c.sent.length, sent);
   assert.ok(existsSync(join(x.dir, file!)));
+});
+
+test('a note that another process removes while this one reads is no note, not a damaged one', () => {
+  const dir = tempDir('notes-');
+  const notes = openNotes(dir, key.publicKey);
+  assert.equal(notes.get(), null);
+  notes.clear('x');
+  assert.equal(readFileSync('src/opens.ts', 'utf8').includes('existsSync'), false, 'one read, not a check and then a read');
 });
 
 test('fateOf gives time its due: a long-gone note expires, however high the chain is now', async () => {

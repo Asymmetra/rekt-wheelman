@@ -1,5 +1,7 @@
 # One background worker. Values marked sync: false are set in the Render dashboard, never here.
 # Put the wallet in a Secret File named bot-keypair.json, or set WALLET_SECRET_KEY instead.
+# The note of the last open is lost with the disk: after a deploy or a restart, the bot reads its positions from the chain, but an
+# open sent seconds before it may not be there yet. For a live bot, add a disk and set STATE_DIR to a folder on it.
 services:
   - type: worker
     name: wheelman
