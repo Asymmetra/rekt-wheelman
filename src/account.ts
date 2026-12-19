@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Keypair, PublicKey, SystemProgram } from '@solana/web3.js';
 import {
   MAX_DELEGATE_DURATION_S, MAX_DELEGATE_WINDOW_S, MIN_DELEGATE_DURATION_S, authorizeSession, configPda, decodeConfig, decodeTradeDelegate, decodeTraderAccount, decodeVault,
-  delegatePda, endSession, ix, sessionStanding, toBase58, toHex, traderPda, vaultPda, type MemoReaderOptions,
+  delegatePda, endSession, ix, sessionStanding, toBase58, toHex, traderPda, vaultPda, type MemoReaderOptions, type SessionStanding,
 } from '@rekt-trading/1000x';
 import { minuteConfigPda, minuteIx, minutePlayerPda, minutePlayerTokenPda, minuteTraderBookFor } from '@rekt-trading/1000x'; // Minute's API ships in the same package
 import { ata, bundleOf, linked, referrerToLink, tokenAmount } from './client.ts';
@@ -142,6 +142,16 @@ export async function sessionStart(
   }
 }
 
+/**
+ * What the key may still spend, in USDC base units; null with no session. Two limits hold at once, the venue's window budget and
+ * the wallet's approval (the allowance), so it is the lower one; and a session in any state but active spends nothing.
+ */
+export function spendable(s: Pick<SessionStanding, 'kind' | 'session' | 'token'>): bigint | null {
+  if (s.session === null) return null;
+  if (s.kind !== 'active') return 0n;
+  return s.session.remaining < s.token.allowance ? s.session.remaining : s.token.allowance;
+}
+
 /** Where a session stands, from the chain. */
 export async function sessionStatus(rpc: Rpc, owner: PublicKey, key: PublicKey | null) {
   const [d, t, k, w] = await rpc.conn.getMultipleAccountsInfo([delegatePda(owner).address, ata(owner, USDC_MINT), CLOCK, key ?? owner], 'confirmed');
@@ -152,7 +162,7 @@ export async function sessionStatus(rpc: Rpc, owner: PublicKey, key: PublicKey |
     state: s.kind, action: s.action, headline: s.headline,
     session: delegate === null ? null : toBase58(delegate.delegate),
     keyMatches: key === null || delegate === null ? null : toBase58(delegate.delegate) === key.toBase58(),
-    remaining: s.session?.remaining ?? null, expiresInS: s.session?.expiresInS ?? null,
+    remaining: spendable(s), expiresInS: s.session?.expiresInS ?? null,
     keySol: key === null ? null : (w?.lamports ?? 0) / 1e9,
   };
 }
