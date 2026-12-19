@@ -1,6 +1,6 @@
 // Every CLI command, through the real argument parser, configuration, risk guard and envelope.
 // Only the connection is fake (test/helpers.ts); nothing here touches a network.
-import { DEFAULT_FUEL_SOL } from '../src/account.ts';
+import { DEFAULT_FUEL_SOL, spendable } from '../src/account.ts';
 import { MIN_SOL } from '../src/risk.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -126,6 +126,14 @@ test('an agent trades only with a session key, never with the owner\'s key', asy
   assert.match(error(await run(withSession, 'open', 'BTC', 'long', '1')).message, /SOL/);
   funded.set(session.key.publicKey.toBase58(), { ...tokenAccount(0n), lamports: 100_000_000 });
   assert.equal(data(await run(withSession, 'open', 'BTC', 'long', '1')).what, 'open');
+});
+
+test('what a session may still spend is the lower of its window and the allowance, and nothing when it is not active', () => {
+  const at = (kind: string, remaining: bigint, allowance: bigint) => spendable({ kind, session: { remaining }, token: { allowance } } as never);
+  assert.equal(at('active', 1_000_000_000n, 5_000_000n), 5_000_000n);
+  assert.equal(at('active', 2_000_000n, 5_000_000n), 2_000_000n);
+  for (const kind of ['expired-approval-live', 'expired', 'displaced', 'allowance-exhausted']) assert.equal(at(kind, 1_000_000_000n, 5_000_000n), 0n, kind);
+  assert.equal(spendable({ kind: 'none', session: null, token: { allowance: 0n } } as never), null);
 });
 
 test('session start, status and end', async () => {
