@@ -132,7 +132,7 @@ test('a caller removes only its own note', async () => {
   const landed = new Set<string>();
   a.c.status = b.c.status = (s) => (landed.has(s) ? LANDED : null);
   const first = go(a.s, bundle(true), turn(5000));
-  while (a.c.sent.length === 0) await wait(5);
+  for (let i = 0; a.c.sent.length === 0; i++) { assert.ok(i < 1000); await wait(5); }
   await wait(50); // it asked once and heard nothing; it asks again after 1 s
   landed.add(a.notes.get()!.signature);
   assert.equal((await refusal(go(b.s, bundle(true)))).code, 'EARLIER_OPEN_LANDED');
@@ -146,7 +146,7 @@ test('two opens at once, from two processes: one is sent', async () => {
   const [a, b] = [chain(dir), chain(dir)];
   // Both have looked for a note and found none before either sends.
   let waiting = 0;
-  a.c.simulate = b.c.simulate = async () => { waiting += 1; while (waiting < 2) await wait(2); };
+  a.c.simulate = b.c.simulate = async () => { waiting += 1; for (let i = 0; waiting < 2 && i < 100; i++) await wait(2); };
   await Promise.all([refusal(go(a.s, bundle(true), turn(400))), refusal(go(b.s, bundle(true), turn(400)))]);
   assert.equal([a, b].filter((x) => x.c.sent.length > 0).length, 1);
 });

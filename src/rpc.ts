@@ -274,8 +274,6 @@ export async function transact(s: Sender, bundle: Bundle, send: boolean): Promis
     throw new Refusal('send', 'EXPIRED', `${signature} did not land before its blockhash expired`, true, 5_000);
   }
   if (out.confirmation !== 'confirmed') throw unconfirmed(signature);
-  // A failure seen only at `processed` can still land on another fork.
-  if (notes !== null && out.err !== null && (await fateOf(s.rpc, note)) !== 'failed') throw unconfirmed(signature);
   if (isRead(s.turn)) notes?.clear(signature);
   if (out.err !== null) throw refusalOf(out.err, out.landed?.logMessages ?? [], programs);
   return { signature, units: out.landed?.computeUnits ?? units, bytes, logs: out.landed?.logMessages ?? [] };

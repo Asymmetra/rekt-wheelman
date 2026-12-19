@@ -205,7 +205,12 @@ async function slowServer() {
   output.on('data', (d) => out.push(...String(d).trim().split('\n')));
   const done = serve(ctx, { mode: 'live', input, output });
   const write = (m: unknown) => input.write(`${JSON.stringify(m)}\n`);
-  const until = async (f: () => boolean) => { while (!f()) await new Promise((r) => setTimeout(r, 5)); };
+  const until = async (f: () => boolean) => {
+    for (let i = 0; !f(); i++) {
+      assert.ok(i < 1000, 'waited 5 s for nothing');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
   return { x, write, until, end: async () => { input.end(); await done; return new Map(out.map((l) => JSON.parse(l) as any).map((a) => [a.id, a])); } };
 }
 
