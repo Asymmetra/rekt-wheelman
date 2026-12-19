@@ -13,7 +13,7 @@ import {
 import type { Config } from './config.ts';
 import { PLAIN_VENUE, Refusal } from './errors.ts';
 import { hostOf, log, redact } from './journal.ts';
-import { fateOf, isRead, maySend, settleNote, unconfirmed, type SendFacts, type Turn } from './opens.ts';
+import { fateOf, isRead, maySend, settleNote, tooLate, unconfirmed, type SendFacts, type Turn } from './opens.ts';
 
 /** The Clock sysvar: slot and unix time in the same read as the accounts. */
 export const CLOCK = new PublicKey('SysvarC1ock11111111111111111111111111111111');
@@ -260,7 +260,7 @@ export async function transact(s: Sender, bundle: Bundle, send: boolean): Promis
   const signature = encodeBase58(tx.signatures[0]!); // known before the send
   // Nothing between this check and the send waits for anything.
   // A late close still does what was asked, once; a late open may be the caller's second.
-  if (bundle.opens ? !maySend(s.turn) : s.turn?.state === 'cancelled') throw new Refusal('send', 'TOO_LATE', 'the caller stopped waiting, so nothing was sent', true, 0);
+  if (bundle.opens ? !maySend(s.turn) : s.turn?.state === 'cancelled') throw tooLate();
   const note = { signature, lastValidBlockHeight: hash.lastValidBlockHeight, at: Date.now() };
   if (notes !== null && !notes.put(note)) throw unconfirmed(notes.get()?.signature ?? 'another open', ' (an earlier open)');
   blockhashes.delete(s.rpc);

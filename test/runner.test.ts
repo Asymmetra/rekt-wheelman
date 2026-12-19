@@ -47,3 +47,16 @@ test('money owed is collected only by a broker that may send', async () => {
     assert.equal(collects, canSend ? 1 : 0);
   }
 });
+
+test('collecting does not mark the request behind it as sent', async () => {
+  const h = await live(true);
+  const turn = { deadline: Date.now() + 5000, state: 'waiting' as const, sent: null };
+  h.sender.turn = turn;
+  let seen: unknown;
+  const { conn } = h.rpc;
+  const read = conn.getMultipleAccountsInfo.bind(conn);
+  conn.getMultipleAccountsInfo = (async (keys: PublicKey[]) => read(keys)) as never;
+  h.sender = new Proxy(h.sender, { get: (t, k) => Reflect.get(t, k), ownKeys: (t) => { seen = 'copied'; return Reflect.ownKeys(t); } });
+  await new Live(h, 'BTC').refresh().catch(() => undefined);
+  assert.deepEqual([seen, turn.sent], ['copied', null]);
+});

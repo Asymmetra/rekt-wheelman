@@ -2,6 +2,7 @@
 // and every tool answering with the CLI's envelope. Only the connection is fake.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import type { AccountInfo } from '@solana/web3.js';
@@ -61,7 +62,7 @@ test('initialize, ping, notifications and protocol errors', async () => {
     'not json',
   ]);
   assert.equal(a.get(1).result.protocolVersion, '2025-06-18');
-  assert.deepEqual(a.get(1).result.serverInfo, { name: 'wheelman', version: '1.0.0' });
+  assert.deepEqual(a.get(1).result.serverInfo, { name: 'wheelman', version: JSON.parse(readFileSync('package.json', 'utf8')).version });
   assert.deepEqual(a.get(1).result.capabilities, { tools: {} });
   assert.deepEqual(a.get(2).result, {});
   assert.equal(a.get(3).error.code, -32601);
@@ -262,6 +263,39 @@ test('an endpoint that hangs: every call is answered in time, and nothing is sen
   assert.equal(s.x.sent, 0);
 });
 
+test('a clock set back after the late answer sends nothing', async () => {
+  const s = await slowServer(50);
+  const real = Date.now;
+  try {
+    s.write(call(1, 'open', OPEN));
+    await s.until(() => s.x.sims === 1);
+    await s.until(() => s.out.length === 1);
+    Date.now = () => real() - 3_600_000;
+    s.x.release();
+    const a = await s.end();
+    assert.equal(envelope(a.get(1)).error.code, 'TOO_LATE');
+    assert.equal(s.x.sent, 0);
+  } finally { Date.now = real; }
+});
+
+test('a paper open that is answered late is not kept', async () => {
+  const ctx = await ctxWith(LIVE);
+  let asked = 0;
+  ctx.prices = { markets: ['BTC'], ticks: async function* () {}, latest: async (market) => { if (++asked === 2) await new Promise((r) => setTimeout(r, 1300)); return { market, price: 100, time: Date.now() }; } };
+  const input = new PassThrough();
+  let out = '';
+  const output = new PassThrough();
+  output.on('data', (d) => (out += d));
+  const done = serve(ctx, { mode: 'paper', input, output, answerMs: 50 });
+  input.write(`${JSON.stringify(call(1, 'open', OPEN))}\n`);
+  for (let i = 0; out === ''; i++) { assert.ok(i < 1000); await new Promise((r) => setTimeout(r, 5)); }
+  await new Promise((r) => setTimeout(r, 500));
+  input.end();
+  await done;
+  assert.equal(envelope(JSON.parse(out)).error.code, 'TOO_LATE');
+  assert.deepEqual(envelope((await talk(ctx, 'paper', [call(2, 'positions')])).get(2)).data.positions, []);
+});
+
 test('an open not sent yet stays unsent when the client closes its end', async () => {
   const s = await slowServer();
   s.write(call(1, 'open', OPEN));
@@ -289,7 +323,7 @@ test('a call without an id, with a used id or with a strange one does not run; a
   s.x.release();
   await s.until(() => s.out.length === 7);
   await s.end();
-  assert.deepEqual([s.x.sent, s.x.sims], [1, 1]);
+  assert.deepEqual([s.x.sent, s.x.sims], [0, 1], 'the refusal may be read as the answer to the first');
 });
 
 test('a server whose first call met a dead endpoint recovers', async () => {

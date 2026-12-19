@@ -2,12 +2,13 @@
 // Read tools always. `open` and `close` only when a session key is configured (they then trade with
 // it, never with the owner's key), or with `wheelman mcp --paper` (they then trade on paper only) or
 // `wheelman mcp --dry-run` (they then only simulate on mainnet).
+import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import * as cmd from './commands.ts';
 import { MARKETS, parseConfig } from './config.ts';
 import { Refusal, envelopeOf, toJson, type Envelope } from './errors.ts';
 import { redact } from './journal.ts';
-import { maySend, unconfirmed, type Turn } from './opens.ts';
+import { maySend, tooLate, unconfirmed, type Turn } from './opens.ts';
 
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
@@ -33,6 +34,8 @@ interface Tool {
   opens: boolean;
   run: (ctx: cmd.Ctx, a: Record<string, unknown>, turn: Turn) => Promise<unknown>;
 }
+
+const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 /** An MCP client stops waiting for a tool after about a minute, and the agent then asks again: answer before that. */
 export const ANSWER_MS = 45_000;
@@ -130,7 +133,7 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
     const a = checked(tool, raw);
     if (!tool.opens) return tool.run(ctx, a, turn);
     const open = async () => {
-      if (!maySend(turn)) throw new Refusal('send', 'TOO_LATE', 'the caller stopped waiting, so nothing was sent', true, 0);
+      if (!maySend(turn)) throw tooLate();
       return tool.run(ctx, a, turn);
     };
     const mine = lastOpen.then(open, open);
@@ -145,8 +148,9 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
     const late = new Promise<never>((_, no) => {
       timer = setTimeout(() => {
         if (turn.sent !== null) return no(unconfirmed(turn.sent));
+        if (turn.state === 'waiting') turn.state = 'left'; // so that no clock can make it sendable again after this answer
         if (tool.annotations.readOnlyHint) return no(new Refusal('rpc', 'TOO_LATE', 'the endpoint did not answer in time', true));
-        if (tool.opens) return no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time, so nothing was sent', true));
+        if (tool.opens) return no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time, so no open was sent', true));
         no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time: the close may still go out, and asking for it again is safe', true));
       }, turn.deadline - Date.now() + GRACE_MS);
     });
@@ -161,7 +165,7 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
         const asked = String(m.params?.protocolVersion ?? '');
         return reply({
           protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0], capabilities: { tools: {} },
-          serverInfo: { name: 'wheelman', version: '1.0.0' },
+          serverInfo: { name: 'wheelman', version: VERSION },
           instructions: 'Wheelman trades on Rekt Knockout and Minute. Every tool answers with {ok, data} or {ok: false, error: {category, code, message, retryable}}. Retry only when retryable is true.',
         });
       }
@@ -180,7 +184,9 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
         // Without an id of its own a call cannot be answered or cancelled, so it must not trade.
         if (m.id === undefined) return;
         if (typeof m.id !== 'string' && typeof m.id !== 'number') return fail(-32600, 'the request id must be a string or a number');
-        if (turns.has(m.id)) return fail(-32600, 'a request with this id is still running');
+        const running = turns.get(m.id);
+        if (running?.state === 'waiting') running.state = 'left'; // its caller may take the refusal below for its answer
+        if (running !== undefined) return fail(-32600, 'a request with this id is still running');
         let out: Envelope;
         const turn: Turn = { deadline: Date.now() + (o.answerMs ?? ANSWER_MS), state: 'waiting', sent: null };
         turns.set(m.id, turn);

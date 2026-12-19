@@ -123,3 +123,4 @@ export interface Turn {
 export const maySend = (t: Turn | null, now = Date.now()): boolean => t === null || (t.state === 'waiting' && now < t.deadline);
 /** Is the caller still there to read the answer? The same question, asked after the send. */
 export const isRead = maySend;
+export const tooLate = (): Refusal => new Refusal('send', 'TOO_LATE', 'the caller stopped waiting, so this was not sent', true, 0);

@@ -65,17 +65,19 @@ test('when every endpoint fails, it stops loudly and names hosts, not keys', asy
 
 test('an endpoint that takes the request and never answers counts as a failure, and the standby takes over', async () => {
   const hosts: string[] = [];
+  let aborted = 0;
   const fetcher = (async (url: string, init: RequestInit) => {
     hosts.push(url);
     if (url === STANDBY) return new Response('{"result":1}', { status: 200 });
     return new Promise((_, no) => {
       const alive = setTimeout(() => no(new Error('it waited for ever')), 5000);
-      init.signal!.addEventListener('abort', () => { clearTimeout(alive); no(init.signal!.reason as Error); });
+      init.signal!.addEventListener('abort', () => { clearTimeout(alive); aborted += 1; no(init.signal!.reason as Error); });
     });
   }) as never;
   const at = Date.now();
   const res = await gatedFetch(PRIMARY, STANDBY, 100, fetcher, async () => {}, 20)(PRIMARY, {});
   assert.equal(await res.text(), '{"result":1}');
   assert.deepEqual(hosts, [...Array(5).fill(PRIMARY), STANDBY]);
+  assert.equal(aborted, 5);
   assert.ok(Date.now() - at < 2000);
 });

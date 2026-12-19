@@ -10,7 +10,7 @@ import { MARKETS, parseConfig, type Config, type Needs } from './config.ts';
 import { Refusal } from './errors.ts';
 import { log, setJournal } from './journal.ts';
 import { createMinuteClient, type MinuteClient } from './minute.ts';
-import { openNotes, type SendFacts, type Turn } from './opens.ts';
+import { maySend, openNotes, tooLate, type SendFacts, type Turn } from './opens.ts';
 import { Paper, readVenue, termsFor, type Venue } from './paper.ts';
 import { priceSource, type PriceSource } from './prices.ts';
 import { guard, type Book } from './risk.ts';
@@ -219,6 +219,7 @@ export async function open(ctx: Ctx, a: Args) {
     check(intent, paper.book(paper.realizedSince(dayStart() * 1000)), h);
     const [id] = paper.place([intent], Date.now());
     await markPaper(ctx, paper); // the next price fills the order
+    if (!maySend(a.turn ?? null)) throw tooLate(); // not saved: its caller was told to ask again
     save();
     const p = paper.open.find((x) => x.id === id);
     return { paper: true, id, market, side: intent.side, stake: usdc(intent.stake), entryPrice: p?.entry ?? null, usdc: usdc(paper.cash) };

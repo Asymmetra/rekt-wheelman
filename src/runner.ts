@@ -174,7 +174,9 @@ export class Live implements Broker {
     if (this.h.sender.canSend && b.owed + b.custody > 0n && Date.now() - this.lastCollect > 300_000) {
       this.lastCollect = Date.now();
       try {
-        const c = await collect(this.h.sender, this.h.owner, true);
+        // Its own turn: the request behind this read must not take the collecting for its own transaction.
+        const turn = this.h.sender.turn && { ...this.h.sender.turn, sent: null };
+        const c = await collect({ ...this.h.sender, turn }, this.h.owner, true);
         if (c !== null) log('collected', { signature: c.signature });
       } catch (e) {
         if (!(e instanceof Refusal)) throw e;

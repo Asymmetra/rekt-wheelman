@@ -122,9 +122,10 @@ and holds no model key.
   The file is in `STATE_DIR` when that is an absolute path, else in `~/.wheelman`. In a container, put it on a volume.
   Processes on different machines do not see each other's file, and two processes of one wallet can each read the
   open-position limit before the other's open lands: trade one wallet from one process.
-- **The MCP server answers an open in about 45 s.** It runs opens one after the other, and it sends nothing for a call
-  that was cancelled, that is past that time, or whose client closed the connection (`TOO_LATE`: for an open, nothing was sent). An argument with a wrong type or an unknown
-  name is refused (`BAD_ARGUMENT`).
+- **The MCP server answers every call in about 45 s.** It runs opens one after the other. It does not send an open that
+  was cancelled, that is past that time, or whose client closed the connection (`TOO_LATE`: that open was not sent). An
+  argument with a wrong type or an unknown name is refused (`BAD_ARGUMENT`). A request that your RPC endpoint does not
+  answer in 10 s counts as failed, and is tried again.
 - **The venue closes positions.** A position ends at its barrier (the stake is gone), at its
   take-profit, at its timer, or after a close request. The venue's keepers send every close. A
   Minute round runs on Minute's clock and has no early close.
