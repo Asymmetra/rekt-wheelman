@@ -65,7 +65,7 @@ export function createMinuteClient(o: KnockoutClientOptions) {
   const custody = minutePlayerTokenPda(player.address).address;
   const session = o.signer !== null && !o.signer.publicKey.equals(owner);
   const signer = o.signer?.publicKey ?? owner;
-  const sender: Sender = { rpc: o.rpc, payer: signer, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, pending: o.pending, waitMs: o.waitMs };
+  const sender: Sender = { rpc: o.rpc, payer: signer, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, canSend: o.canSend, notes: o.notes, turn: o.turn };
   const reader = memoReader(connectionReader(o.rpc.conn), o.store === undefined ? {} : { store: o.store });
   let lookupTables: AddressLookupTableAccount[] | null = null;
 
@@ -187,10 +187,10 @@ export function createMinuteClient(o: KnockoutClientOptions) {
     preview,
     history,
     settlement,
-    async round(order: RoundOrder): Promise<{ seq: bigint; signature: string }> {
+    async round(order: RoundOrder): Promise<{ seq: bigint | null; signature: string }> {
       const sent = await transact(sender, await buildRound(order), true);
       const opened = minuteEventPayloads(sent.logs).map(decodeMinuteEvent).find((e) => e?.name === 'RoundOpened');
-      return { seq: (opened?.event as { seq: bigint } | undefined)?.seq ?? 0n, signature: sent.signature! };
+      return { seq: (opened?.event as { seq: bigint } | undefined)?.seq ?? null, signature: sent.signature! };
     },
     build: { round: buildRound },
   };

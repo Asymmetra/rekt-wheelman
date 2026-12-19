@@ -7,6 +7,7 @@ import * as cmd from './commands.ts';
 import { MARKETS, parseConfig } from './config.ts';
 import { Refusal, envelopeOf, toJson, type Envelope } from './errors.ts';
 import { redact } from './journal.ts';
+import { maySend, type Turn } from './opens.ts';
 
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
@@ -28,26 +29,50 @@ interface Tool {
   description: string;
   inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] };
   annotations: { readOnlyHint: boolean; destructiveHint?: boolean; openWorldHint: boolean };
-  run: (ctx: cmd.Ctx, a: Record<string, unknown>) => Promise<unknown>;
+  /** It opens a position: such calls run one after the other, limits check to answer, and never after their caller is gone. */
+  opens: boolean;
+  run: (ctx: cmd.Ctx, a: Record<string, unknown>, turn: Turn) => Promise<unknown>;
 }
 
-const args = (a: Record<string, unknown>): cmd.Args => ({
+/** An MCP client stops waiting for a tool after about a minute, and the agent then asks again: answer before that. */
+export const ANSWER_MS = 45_000;
+
+/**
+ * The arguments against the tool's own schema. A flag with the wrong type or name must not pass as "not given": `dry_run: "true"`
+ * would then trade.
+ */
+function checked(tool: Tool, raw: unknown): Record<string, unknown> {
+  const bad = (why: string) => new Refusal('config', 'BAD_ARGUMENT', why);
+  const a = raw ?? {};
+  if (typeof a !== 'object' || Array.isArray(a)) throw bad('the arguments must be an object');
+  const known = tool.inputSchema.properties as Record<string, { type: string; enum?: readonly string[] }>;
+  for (const [k, v] of Object.entries(a)) {
+    const p = Object.hasOwn(known, k) ? known[k] : undefined;
+    if (p === undefined) throw bad(`there is no argument ${k}; it takes ${Object.keys(known).join(', ') || 'none'}`);
+    if (typeof v !== p.type || (typeof v === 'number' && !Number.isFinite(v))) throw bad(`${k} must be a ${p.type}`);
+    if (p.enum !== undefined && !p.enum.includes(v as string)) throw bad(k === 'side' ? 'side must be long or short' : `${k} must be one of ${p.enum.join(', ')}`);
+  }
+  for (const k of tool.inputSchema.required ?? []) if (!Object.hasOwn(a, k)) throw bad(`${k} is required`);
+  return a as Record<string, unknown>;
+}
+
+const args = (a: Record<string, unknown>, turn: Turn): cmd.Args => ({
   market: a.market as string | undefined, side: a.side as string | undefined, usd: a.usd === undefined ? undefined : String(a.usd),
   target: a.target as number | undefined, timer: a.timer as number | undefined, minute: a.minute === true, id: a.id === undefined ? undefined : String(a.id),
-  paper: a.paper === true, dryRun: a.dry_run === true,
+  paper: a.paper === true, dryRun: a.dry_run === true, turn,
 });
 
 const READ: Tool[] = [
   { name: 'markets', description: 'Every market: open or not and why, stake bounds, leverage, fees, room left on each side.',
-    inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, openWorldHint: true }, run: (ctx) => cmd.markets(ctx) },
+    inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, openWorldHint: true }, opens: false, run: (ctx) => cmd.markets(ctx) },
   { name: 'preview', description: 'What an open costs and what it pays at its target and at its barrier, after every fee. Sends nothing.',
     inputSchema: { type: 'object', properties: order, required: ['market', 'side', 'usd'] }, annotations: { readOnlyHint: true, openWorldHint: true },
-    run: (ctx, a) => cmd.preview(ctx, args(a)) },
+    opens: false, run: (ctx, a, turn) => cmd.preview(ctx, args(a, turn)) },
   { name: 'positions', description: 'The wallet\'s open positions and Minute rounds, its balances and today\'s result (the paper account with paper: true, and always on a --paper server).',
     inputSchema: { type: 'object', properties: { paper: modes.paper } }, annotations: { readOnlyHint: true, openWorldHint: true },
-    run: (ctx, a) => cmd.positions(ctx, args(a)) },
+    opens: false, run: (ctx, a, turn) => cmd.positions(ctx, args(a, turn)) },
   { name: 'session_status', description: 'Where the session key stands: active, expired or ended, what it may still spend, when it expires.',
-    inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, openWorldHint: true }, run: (ctx) => cmd.sessionStatusCommand(ctx) },
+    inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, openWorldHint: true }, opens: false, run: (ctx) => cmd.sessionStatusCommand(ctx) },
 ];
 
 /** What every tool call of a server does, fixed when it starts. */
@@ -64,10 +89,10 @@ const trading = (mode: Mode): Tool[] => {
   return [
     { name: 'open', description: `Open a Knockout position (or a Minute round with minute: true).${note}`,
       inputSchema: { type: 'object', properties: { ...order, ...modes }, required: ['market', 'side', 'usd'] },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, run: (ctx, a) => cmd.open(ctx, args(a)) },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, opens: true, run: (ctx, a, turn) => cmd.open(ctx, args(a, turn)) },
     { name: 'close', description: `Ask the venue to close a Knockout position by its id.${note}`,
       inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'the position id (its seq)' }, market: order.market, ...modes }, required: ['id'] },
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, run: (ctx, a) => cmd.close(ctx, args(a)) },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, opens: false, run: (ctx, a, turn) => cmd.close(ctx, args(a, turn)) },
   ];
 };
 
@@ -76,7 +101,7 @@ const trading = (mode: Mode): Tool[] => {
  * list, so `positions` shows what a paper `open` did, and a tool added later cannot send.
  */
 const FORCED = { paper: { paper: true, dry_run: false }, 'dry-run': { paper: false, dry_run: true } };
-const forced = (tools: Tool[], mode: keyof typeof FORCED): Tool[] => tools.map((t) => ({ ...t, run: (ctx, a) => t.run(ctx, { ...a, ...FORCED[mode] }) }));
+const forced = (tools: Tool[], mode: keyof typeof FORCED): Tool[] => tools.map((t) => ({ ...t, run: (ctx, a, turn) => t.run(ctx, { ...a, ...FORCED[mode] }, turn) }));
 
 /** The tools this server offers: trading tools only with a session key, on paper or in a dry run. `--paper` and `--dry-run` win over a session key. */
 function toolsFor(ctx: cmd.Ctx, mode: Mode): Tool[] {
@@ -96,6 +121,20 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
   const send = (message: unknown) => output.write(`${redact(toJson(message))}\n`);
   const lines = createInterface({ input: o.input ?? process.stdin, crlfDelay: Infinity });
   const pending: Promise<void>[] = [];
+  const turns = new Map<string | number, Turn>();
+  let lastOpen: Promise<unknown> = Promise.resolve();
+
+  const run = (tool: Tool, raw: unknown, turn: Turn): Promise<unknown> => {
+    const a = checked(tool, raw);
+    if (!tool.opens) return tool.run(ctx, a, turn);
+    const open = async () => {
+      if (!maySend(turn)) throw new Refusal('send', 'TOO_LATE', 'the caller stopped waiting, so nothing was sent', true, 0);
+      return tool.run(ctx, a, turn);
+    };
+    const mine = lastOpen.then(open, open);
+    lastOpen = mine;
+    return mine;
+  };
 
   const answer = async (m: { id?: string | number; method?: string; params?: Record<string, unknown> }) => {
     const reply = (result: unknown) => send({ jsonrpc: '2.0', id: m.id, result });
@@ -109,19 +148,28 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
           instructions: 'Wheelman trades on Rekt Knockout and Minute. Every tool answers with {ok, data} or {ok: false, error: {category, code, message, retryable}}. Retry only when retryable is true.',
         });
       }
+      case 'notifications/cancelled': {
+        const turn = turns.get(m.params?.requestId as string | number);
+        if (turn !== undefined) turn.state = 'cancelled';
+        return;
+      }
       case 'ping':
         return reply({});
       case 'tools/list':
-        return reply({ tools: tools.map(({ run: _run, ...t }) => t) });
+        return reply({ tools: tools.map(({ run: _run, opens: _opens, ...t }) => ({ ...t, inputSchema: { ...t.inputSchema, additionalProperties: false } })) });
       case 'tools/call': {
         const tool = tools.find((t) => t.name === m.params?.name);
         if (tool === undefined) return fail(-32602, `unknown tool ${String(m.params?.name)}`);
         let out: Envelope;
+        const turn: Turn = { deadline: Date.now() + ANSWER_MS, state: 'waiting' };
+        if (m.id !== undefined) turns.set(m.id, turn);
         try {
-          out = { ok: true, data: await tool.run(ctx, (m.params?.arguments as Record<string, unknown> | undefined) ?? {}) };
+          out = { ok: true, data: await run(tool, m.params?.arguments, turn) };
         } catch (e) {
           out = envelopeOf(e instanceof Error || e instanceof Refusal ? e : new Error(String(e)));
         }
+        if (m.id !== undefined) turns.delete(m.id);
+        if (turn.state === 'cancelled') return; // the client asked for no answer
         return reply({ content: [{ type: 'text', text: toJson(out) }], isError: !out.ok });
       }
       default:
@@ -141,5 +189,7 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
     // A notification (no id) gets no answer; requests are answered as they finish.
     pending.push(answer(m).then(() => undefined));
   }
+  // The client closed its end: it may never read what is still running, so those opens keep their note.
+  for (const t of turns.values()) if (t.state === 'waiting') t.state = 'left';
   await Promise.all(pending);
 }

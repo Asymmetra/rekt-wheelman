@@ -17,6 +17,7 @@ import {
 import { MARKETS } from './config.ts';
 import { Refusal } from './errors.ts';
 import { payoutAt, scaled, termsFor } from './paper.ts';
+import type { SendFacts } from './opens.ts';
 import { CLOCK, transact, type Bundle, type Rpc, type Sender } from './rpc.ts';
 
 export type Side = 'long' | 'short';
@@ -27,7 +28,7 @@ export const ata = (owner: PublicKey, mint: PublicKey): PublicKey =>
 export const tokenAmount = (data: Uint8Array | null | undefined): bigint => (data == null || data.length < 72 ? 0n : Buffer.from(data).readBigUInt64LE(64));
 const clockOf = (data: Uint8Array) => ({ slot: Buffer.from(data).readBigUInt64LE(0), unix: Buffer.from(data).readBigInt64LE(32) });
 
-export interface KnockoutClientOptions {
+export interface KnockoutClientOptions extends SendFacts {
   rpc: Rpc;
   /** The wallet whose book trades. */
   owner: PublicKey;
@@ -42,16 +43,13 @@ export interface KnockoutClientOptions {
    * has no link yet. The owner signs the link, so a session key cannot carry it. A link is for life.
    */
   referrer?: PublicKey | null;
-  /** Where an open is written down until its end is known, and how long to wait for that: see `Sender`. */
-  pending?: Sender['pending'];
-  waitMs?: number;
 }
 
 /**
  * The referrer to link in this trade, or null: none was given, or the owner already has a link (a second one is refused).
  * Refused locally: a session key (the owner signs a link) and the owner as its own referrer.
  */
-export async function referrerToLink(o: KnockoutClientOptions, session: boolean): Promise<PublicKey | null> {
+export async function referrerToLink(o: Pick<KnockoutClientOptions, 'rpc' | 'owner' | 'referrer'>, session: boolean): Promise<PublicKey | null> {
   const referrer = o.referrer ?? null;
   if (referrer === null) return null;
   if (session) {
@@ -111,7 +109,6 @@ export interface Preview {
 }
 
 export interface Opened {
-  seq: bigint;
   seqs: bigint[];
   signature: string;
 }
@@ -154,7 +151,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
   const book = traderPda(owner).address;
   const session = o.signer !== null && !o.signer.publicKey.equals(owner);
   const authority = o.signer?.publicKey ?? owner;
-  const sender: Sender = { rpc: o.rpc, payer: authority, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, pending: o.pending, waitMs: o.waitMs };
+  const sender: Sender = { rpc: o.rpc, payer: authority, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, canSend: o.canSend, notes: o.notes, turn: o.turn };
   const reader = memoReader(connectionReader(o.rpc.conn), o.store === undefined ? {} : { store: o.store });
   let vaultToken: Promise<{ address: PublicKey; mint: PublicKey }> | null = null;
 
@@ -354,7 +351,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
         preTokenBalances: null, postTokenBalances: null, feePayer: null, computeUnits: null, returnData: null,
       });
       const seqs = venueEventsNamed(receipt, 'PositionOpened').map((e) => e.seq);
-      return { seq: seqs[0]!, seqs, signature: sent.signature! };
+      return { seqs, signature: sent.signature! };
     },
     async close(seq: bigint): Promise<{ signature: string }> {
       return { signature: (await transact(sender, await buildClose(seq), true)).signature! };

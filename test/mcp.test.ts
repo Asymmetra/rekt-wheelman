@@ -9,7 +9,9 @@ import { USDC_MINT } from '../src/account.ts';
 import { ata } from '../src/client.ts';
 import { makeCtx, type Ctx } from '../src/commands.ts';
 import { serve, type Mode } from '../src/mcp.ts';
-import { fakeHandles, fakeRpc, keypairFile, tempDir, tokenAccount } from './helpers.ts';
+import type { SendFacts } from '../src/opens.ts';
+import { transact } from '../src/rpc.ts';
+import { bundle, fakeHandles, fakeRpc, keypairFile, NO_SEND, tempDir, tokenAccount } from './helpers.ts';
 
 const dir = tempDir('mcp-');
 const owner = keypairFile(dir, 'owner-keypair.json');
@@ -22,7 +24,7 @@ const accounts = new Map<string, AccountInfo<Buffer>>([
 async function ctxWith(env: Record<string, string>): Promise<Ctx> {
   const ctx = await makeCtx({ RPC_URL: 'https://rpc.example.com', STATE_DIR: tempDir('state-'), DAILY_LOSS_USDC: '5', ...env }, true);
   const rpc = fakeRpc(accounts);
-  ctx.connect = async (cfg, game, signer) => fakeHandles(cfg, game, signer, rpc);
+  ctx.connect = async (cfg, game, signer, _referrer, facts) => fakeHandles(cfg, game, signer, rpc, [], facts);
   ctx.prices = { markets: ['BTC'], ticks: async function* () {}, latest: async (market) => ({ market, price: 100, time: Date.now() }) };
   return ctx;
 }
@@ -132,7 +134,7 @@ test('--dry-run wins over a session key: open and close only simulate, whatever 
   const calls: string[] = [];
   const ctx = await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() });
   const connect = ctx.connect!;
-  ctx.connect = async (cfg, game, signer) => ({ ...(await connect(cfg, game, signer, null)), ...fakeHandles(cfg, game, signer, fakeRpc(accounts), calls) });
+  ctx.connect = async (cfg, game, signer) => ({ ...(await connect(cfg, game, signer, null, NO_SEND)), ...fakeHandles(cfg, game, signer, fakeRpc(accounts), calls) });
   const a = await talk(ctx, 'dry-run', [
     { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     call(2, 'open', { market: 'BTC', side: 'long', usd: '1', dry_run: false, paper: true }), call(3, 'open', { market: 'BTC', side: 'long', usd: '1', minute: true }), call(4, 'close', { id: '7' }),
@@ -140,6 +142,113 @@ test('--dry-run wins over a session key: open and close only simulate, whatever 
   for (const t of a.get(1).result.tools.filter((x: any) => ['open', 'close'].includes(x.name))) assert.match(t.description, /Dry run only/);
   for (const id of [2, 3, 4]) assert.deepEqual([envelope(a.get(id)).data.dryRun, envelope(a.get(id)).data.simulated], [true, true]);
   assert.deepEqual(calls.filter((c) => /^(open|close|round)/.test(c)), [], 'nothing reached a send');
+});
+
+const LIVE = { SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() };
+const OPEN = { market: 'BTC', side: 'long', usd: '1' };
+
+test('every tool states what it may do: only a live open or close can send, and an open is written down', async () => {
+  const given: Record<string, unknown> = { open: OPEN, close: { id: '7' }, preview: OPEN };
+  for (const mode of ['live', 'paper', 'dry-run'] as const) {
+    const ctx = await ctxWith(LIVE);
+    const tools = (await talk(ctx, mode, [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }])).get(1).result.tools as { name: string; annotations: { readOnlyHint: boolean } }[];
+    for (const t of tools) {
+      const seen: SendFacts[] = [];
+      const connect = ctx.connect!;
+      ctx.connect = async (cfg, game, signer, referrer, facts) => { seen.push(facts); return connect(cfg, game, signer, referrer, facts); };
+      await talk(ctx, mode, [call(2, t.name, (given[t.name] ?? {}) as Record<string, unknown>)]);
+      ctx.connect = connect;
+      const trades = mode === 'live' && ['open', 'close'].includes(t.name); // a new tool that sends must be added here by hand
+      for (const f of seen) assert.deepEqual([f.canSend, f.notes !== null, f.turn !== null && trades], [trades, trades, trades], `${mode} ${t.name}`);
+      assert.ok(seen.length > 0 || t.name === 'markets' || t.name === 'session_status', t.name);
+    }
+  }
+});
+
+test('a wrong type, an unknown name or a missing argument is refused before anything runs', async () => {
+  const ctx = await ctxWith(LIVE);
+  let connected = 0;
+  const connect = ctx.connect!;
+  ctx.connect = (...a) => { connected += 1; return connect(...a); };
+  const wrong: unknown[] = [{ ...OPEN, dry_run: 'true' }, { ...OPEN, dryRun: true }, { ...OPEN, paper: 1 }, { ...OPEN, usd: 1 }, { ...OPEN, side: 'up' }, { ...OPEN, target: '2' }, { ...OPEN, __proto__x: 1 }, { market: 'BTC', side: 'long' }, [OPEN], 'x'];
+  const a = await talk(ctx, 'live', wrong.map((args, i) => call(i, 'open', args as Record<string, unknown>)));
+  wrong.forEach((args, i) => assert.deepEqual([envelope(a.get(i)).ok, envelope(a.get(i)).error.code], [false, 'BAD_ARGUMENT'], JSON.stringify(args)));
+  assert.equal(connected, 0);
+});
+
+/** A live server whose opens go through the real `transact`; `stall` holds the first simulation. */
+async function slowServer() {
+  const ctx = await ctxWith(LIVE);
+  const x = { sent: 0, sims: 0, running: 0, most: 0, release: () => {} };
+  const held = new Promise<void>((r) => (x.release = r));
+  const rpc = fakeRpc(accounts);
+  const simulate = rpc.conn.simulateTransaction.bind(rpc.conn) as (...a: unknown[]) => Promise<unknown>;
+  Object.assign(rpc.conn as object, {
+    simulateTransaction: async (...a: unknown[]) => { if (++x.sims === 1) await held; return simulate(...a); },
+    sendRawTransaction: async () => { x.sent += 1; return 'ok'; },
+    getSignatureStatuses: async () => ({ context: { slot: 500 }, value: [{ slot: 1, confirmations: 1, err: null, confirmationStatus: 'confirmed' }] }),
+    getEpochInfo: async () => ({ blockHeight: 50, absoluteSlot: 500 }),
+  });
+  ctx.connect = async (cfg, game, signer, _r, facts) => {
+    const h = fakeHandles(cfg, game, signer, rpc, [], facts);
+    h.knockout.open = async () => {
+      x.most = Math.max(x.most, ++x.running);
+      try {
+        return { seqs: [7n], signature: (await transact(h.sender, bundle(), true)).signature! };
+      } finally { x.running -= 1; }
+    };
+    return h;
+  };
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const out: string[] = [];
+  output.on('data', (d) => out.push(...String(d).trim().split('\n')));
+  const done = serve(ctx, { mode: 'live', input, output });
+  const write = (m: unknown) => input.write(`${JSON.stringify(m)}\n`);
+  const until = async (f: () => boolean) => { while (!f()) await new Promise((r) => setTimeout(r, 5)); };
+  return { x, write, until, end: async () => { input.end(); await done; return new Map(out.map((l) => JSON.parse(l) as any).map((a) => [a.id, a])); } };
+}
+
+test('a client that gives up on an open and asks again gets one position', async () => {
+  const s = await slowServer();
+  s.write(call(1, 'open', OPEN));
+  await s.until(() => s.x.sims === 1);
+  s.write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 1 } });
+  s.write(call(2, 'open', OPEN));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(s.x.sims, 1, 'the second waits for the first to end');
+  s.x.release();
+  await s.until(() => s.x.sent > 0);
+  const a = await s.end();
+  assert.deepEqual([s.x.sent, s.x.most, a.has(1)], [1, 1, false]);
+});
+
+test('opens run one after the other, and one queued behind them is dropped when cancelled', async () => {
+  const s = await slowServer();
+  for (const id of [1, 2, 3]) s.write(call(id, 'open', OPEN));
+  await s.until(() => s.x.sims === 1);
+  s.write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+  await new Promise((r) => setTimeout(r, 20));
+  s.x.release();
+  await s.until(() => s.x.sims === 2);
+  const a = await s.end();
+  assert.equal(s.x.most, 1);
+  assert.deepEqual([s.x.sent, a.has(2)], [2, false]);
+  assert.equal(envelope(a.get(3)).ok, true);
+});
+
+test('a server whose first call met a dead endpoint recovers', async () => {
+  const real = globalThis.fetch;
+  let hits = 0;
+  globalThis.fetch = (async () => { hits += 1; return new Response('{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"down"}}', { status: 200 }); }) as typeof fetch;
+  try {
+    const ctx = await makeCtx({ RPC_URL: 'https://rpc.example.com', STATE_DIR: tempDir('state-'), DAILY_LOSS_USDC: '5', OWNER: LIVE.OWNER }, true);
+    for (let i = 0; i < 2; i++) {
+      const before = hits;
+      await talk(ctx, 'live', [call(1, 'positions')]);
+      assert.ok(hits > before, `call ${i + 1} reached the endpoint`);
+    }
+  } finally { globalThis.fetch = real; }
 });
 
 test('the real server process writes nothing but JSON-RPC on stdout', async () => {

@@ -95,7 +95,8 @@ and holds no model key.
 - **MCP.** `wheelman mcp --env agent.env` serves `markets`, `preview`, `positions` and
   `session_status`. With a session key configured it adds `open` and `close`, signed by the
   session key; with `--paper` it adds them as paper-only, and `positions` shows the paper account;
-  with `--dry-run` it adds them as simulations on mainnet that send nothing. It never signs with the owner's key.
+  with `--dry-run` it adds them as simulations on mainnet. Those two servers send nothing at all, the collecting of
+  payouts included. It never signs with the owner's key.
 
   | client | how to add it |
   |---|---|
@@ -114,9 +115,16 @@ and holds no model key.
 
 - **An open is an order.** The venue fills it at its own next price, after a short delay, or returns
   the whole stake. Wheelman needs prices only for a strategy's signal and for paper fills.
-- **A lost answer never becomes a second position.** Wheelman writes an open down before it sends it. If the
-  answer is lost (`UNCONFIRMED`), the next open first asks the chain about that one: `EARLIER_OPEN_LANDED` means it
-  landed and nothing was sent now, so read `positions` before another open.
+- **An open with a lost answer is settled before the next one.** Wheelman writes an open down before it sends it, in
+  one file for each owner. If the answer is lost (`UNCONFIRMED`), the next open first asks the chain about that one:
+  `EARLIER_OPEN_LANDED` means it landed and nothing was sent now, so read `positions` before another open.
+  `PENDING_UNREADABLE` means the file is damaged: check `positions`, then delete the file that the message names.
+  The file is in `STATE_DIR` when that is an absolute path, else in `~/.wheelman`. In a container, put it on a volume.
+  Processes on different machines do not see each other's file, and two processes of one wallet can each read the
+  open-position limit before the other's open lands: trade one wallet from one process.
+- **The MCP server answers an open in about 45 s.** It runs opens one after the other, and it sends nothing for a call
+  that was cancelled or is past that time (`TOO_LATE`, nothing was sent). An argument with a wrong type or an unknown
+  name is refused (`BAD_ARGUMENT`).
 - **The venue closes positions.** A position ends at its barrier (the stake is gone), at its
   take-profit, at its timer, or after a close request. The venue's keepers send every close. A
   Minute round runs on Minute's clock and has no early close.

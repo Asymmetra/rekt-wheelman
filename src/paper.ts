@@ -16,7 +16,7 @@ import { PLAIN_VENUE, Refusal } from './errors.ts';
 import { log } from './journal.ts';
 import type { Tick } from './prices.ts';
 import { usd, type Book } from './risk.ts';
-import type { Broker } from './runner.ts';
+import type { Broker, Hold } from './runner.ts';
 import type { Game, Intent, Position, Side } from './strategies/index.ts';
 
 type Governed = ReturnType<typeof governedFrom>;
@@ -232,16 +232,16 @@ export class Paper implements Broker {
 
   async beforeAct(): Promise<void> {}
 
-  async execute(intents: Intent[], now: number): Promise<number> {
+  async execute(intents: Intent[], now: number): Promise<Hold> {
     try {
       const ids = this.place(intents, now);
       for (const { kind, ...i } of intents) log('paper-intent', { intent: kind, ...i, ...('stake' in i ? { stake: usd(i.stake) } : {}) });
       if (ids.length > 0) log('paper-open', { ids });
-      return 0;
+      return { open: 0, close: 0 };
     } catch (e) {
       if (!(e instanceof Refusal)) throw e;
       log('refused', { code: e.code, message: e.message });
-      return now + e.waitMs;
+      return { open: now + e.waitMs, close: 0 };
     }
   }
 

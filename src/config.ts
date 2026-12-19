@@ -1,6 +1,8 @@
 // Configuration: environment variables only (`.env` on a laptop, the host's settings elsewhere).
 // `.env.example` documents every variable. A bad value is refused here, before any RPC call.
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { Keypair, PublicKey } from '@solana/web3.js';
 import { parseUsdc } from '@rekt-trading/1000x';
 import { Refusal } from './errors.ts';
@@ -37,6 +39,8 @@ export interface Config {
   limits: Limits;
   paperUsdc: bigint;
   stateDir: string;
+  /** Where opens are written down: never relative to the working directory, so a restart from elsewhere finds them. */
+  notesDir: string;
 }
 
 /** What a command needs from the configuration. */
@@ -221,6 +225,7 @@ export function parseConfig(env: Env, needs: Needs, strategies: Map<string, Stra
     tip: tipLamports > 0 && tipAccount !== null ? { lamports: tipLamports, account: tipAccount } : null,
     wallet, session, sessionPath, owner, market, strategy, params, priceSource, replayFile, limits, paperUsdc,
     stateDir: get('STATE_DIR') ?? '.wheelman',
+    notesDir: isAbsolute(get('STATE_DIR') ?? '') ? get('STATE_DIR')! : join(homedir(), '.wheelman'),
   };
 }
 

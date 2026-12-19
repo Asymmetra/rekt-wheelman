@@ -13,6 +13,7 @@ import {
 import type { Config } from './config.ts';
 import { PLAIN_VENUE, Refusal } from './errors.ts';
 import { hostOf, log, redact } from './journal.ts';
+import { fateOf, isRead, maySend, settleNote, unconfirmed, type SendFacts, type Turn } from './opens.ts';
 
 /** The Clock sysvar: slot and unix time in the same read as the accounts. */
 export const CLOCK = new PublicKey('SysvarC1ock11111111111111111111111111111111');
@@ -155,11 +156,12 @@ async function sendAndConfirm(rpc: Rpc, tx: VersionedTransaction, signature: str
   // A send that fails may still have arrived: only the chain says. Go on to ask it, and keep sending the same bytes.
   const first = rpc.send.sendRawTransaction(bytes, options).catch((e: unknown) => log('send-answer-lost', { signature, message: redact(e instanceof Error ? e.message : String(e)) }));
   let done = false;
+  const until = Date.now() + waitMs; // a read that never returns must not keep this going
   void (async () => {
     await first;
-    while (!done) {
+    while (!done && Date.now() < until) {
       await sleep(2000);
-      if (!done) await rpc.send.sendRawTransaction(bytes, options).catch(() => undefined);
+      if (!done && Date.now() < until) await rpc.send.sendRawTransaction(bytes, options).catch(() => undefined);
     }
   })();
   try {
@@ -176,46 +178,17 @@ async function sendAndConfirm(rpc: Rpc, tx: VersionedTransaction, signature: str
   }
 }
 
-const unconfirmed = (signature: string, why = '') =>
-  new Refusal('send', 'UNCONFIRMED', `${signature} is not confirmed${why}: read your positions before you send again`, false, 60_000);
-
-/** An open that was sent and whose end is not known yet. Kept outside the process, so a restart still knows it. */
-export interface PendingOpen {
-  signature: string;
-  lastValidBlockHeight: number;
-}
-export interface PendingOpens {
-  get(): PendingOpen | null;
-  set(p: PendingOpen | null): void;
-}
-
-/**
- * Before another open: what became of the last one whose answer was lost? Landed: say so once, and open nothing, because the
- * caller may be repeating it. Failed or expired: it can never open anything, go on. Not known: refuse.
- */
-async function settlePending(rpc: Rpc, pending: PendingOpens): Promise<void> {
-  const p = pending.get();
-  if (p === null) return;
-  // The height first: a signature absent AFTER its last valid block has passed can never land.
-  let height: number;
-  let status;
-  try {
-    height = (await rpc.conn.getEpochInfo('confirmed')).blockHeight ?? 0;
-    status = (await rpc.conn.getSignatureStatuses([p.signature], { searchTransactionHistory: true })).value[0] ?? null;
-  } catch (e) {
-    throw unconfirmed(p.signature, ` (an earlier open; ${redact(e instanceof Error ? e.message : String(e))})`);
-  }
-  if (status === null && height <= p.lastValidBlockHeight) throw unconfirmed(p.signature, ' (an earlier open)');
-  if (status !== null && status.err === null) {
-    if (status.confirmationStatus === 'processed') throw unconfirmed(p.signature, ' (an earlier open)');
-    pending.set(null);
-    throw new Refusal('send', 'EARLIER_OPEN_LANDED', `an earlier open, ${p.signature}, landed after its answer was lost. Nothing was sent now. Read your positions; open again only if you want one more`, false, 5_000);
-  }
-  pending.set(null);
+/** The result, or null when the caller's deadline comes first. The work goes on behind it and can only be read from the chain. */
+async function byDeadline<T>(turn: Turn | null, work: Promise<T>): Promise<T | null> {
+  if (turn === null) return work;
+  work.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), Math.max(0, turn.deadline - Date.now()))));
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 /** Who pays and signs a transaction, and what it may spend on fees. */
-export interface Sender {
+export interface Sender extends SendFacts {
   rpc: Rpc;
   /** The fee payer: the owner, or a session key that signs and pays. */
   payer: PublicKey;
@@ -225,10 +198,6 @@ export interface Sender {
   cosigners?: Keypair[];
   maxPriorityFee: number;
   tip: { lamports: number; account: PublicKey } | null;
-  /** Where an open is written down before it is sent, until its end is known. */
-  pending?: PendingOpens;
-  /** How long to wait for a confirmation, in ms (150 s). An agent's client gives up sooner than that. */
-  waitMs?: number;
 }
 
 /** Instructions and the compute units they need. */
@@ -237,7 +206,7 @@ export interface Bundle {
   computeUnits: number;
   lookupTables?: AddressLookupTableAccount[];
   /** It opens a position or a round: never sent while an earlier open is unresolved. */
-  opens?: boolean;
+  opens: boolean;
 }
 
 export interface Sent {
@@ -256,8 +225,10 @@ const WAIT: Record<string, number> = { immediately: 5_000, 'after-state-changes'
  * by the cluster. A refusal at any step throws a Refusal; nothing is sent after a failed simulation.
  */
 export async function transact(s: Sender, bundle: Bundle, send: boolean): Promise<Sent> {
-  const pending = send && bundle.opens === true ? s.pending : undefined;
-  if (pending !== undefined) await settlePending(s.rpc, pending);
+  if (send && !s.canSend) throw new Refusal('internal', 'CANNOT_SEND', 'this command only simulates: it sends nothing');
+  const notes = send && bundle.opens ? s.notes : null;
+  if (send && bundle.opens && notes === null) throw new Refusal('internal', 'NO_NOTES', 'an open needs a place to be written down first');
+  if (notes !== null) await settleNote(s.rpc, notes, s.turn);
   const writable = [...new Set(bundle.instructions.flatMap((x) => x.keys.filter((k) => k.isWritable).map((k) => k.pubkey.toBase58())))];
   const fee = await priorityFee(s.rpc, writable.map((k) => new PublicKey(k)), s.maxPriorityFee);
   const list = [
@@ -285,16 +256,27 @@ export async function transact(s: Sender, bundle: Bundle, send: boolean): Promis
   if (s.signer === null) throw new Refusal('config', 'NO_SIGNER', 'there is no key to sign with');
 
   const signature = encodeBase58(tx.signatures[0]!); // known before the send
-  // Another open of this wallet may have been written down while this one was built: one at a time.
-  const other = pending?.get() ?? null;
-  if (other !== null) throw unconfirmed(other.signature, ' (an earlier open)');
-  pending?.set({ signature, lastValidBlockHeight: hash.lastValidBlockHeight });
+  // Nothing between this check and the send waits for anything.
+  // A late close still does what was asked, once; a late open may be the caller's second.
+  if (bundle.opens ? !maySend(s.turn) : s.turn?.state === 'cancelled') throw new Refusal('send', 'TOO_LATE', 'the caller stopped waiting, so nothing was sent', true, 0);
+  const note = { signature, lastValidBlockHeight: hash.lastValidBlockHeight, at: Date.now() };
+  if (notes !== null && !notes.put(note)) throw unconfirmed(notes.get()?.signature ?? 'another open', ' (an earlier open)');
   blockhashes.delete(s.rpc);
-  const out = await sendAndConfirm(s.rpc, tx, signature, hash.lastValidBlockHeight, s.waitMs ?? 150_000);
-  if (out.confirmation === 'expired' || out.confirmation === 'confirmed') pending?.set(null);
-  // An expired blockhash with no landing can never land: a resend is safe. An unknown is not.
-  if (out.confirmation === 'expired') throw new Refusal('send', 'EXPIRED', `${signature} did not land before its blockhash expired`, true, 5_000);
+  const out = await byDeadline(s.turn, sendAndConfirm(s.rpc, tx, signature, hash.lastValidBlockHeight, s.turn === null ? 150_000 : Math.max(0, s.turn.deadline - Date.now())));
+  if (out === null) throw unconfirmed(signature);
+  // An open's note goes when the chain has spoken and the caller is there to read it. Kept, it only costs the next open a question.
+  if (out.confirmation === 'expired') {
+    if (notes !== null) {
+      if ((await fateOf(s.rpc, note)) !== 'expired') throw unconfirmed(signature);
+      notes.clear(signature);
+    }
+    // Expired with no landing can never land: a resend is safe. An unknown is not.
+    throw new Refusal('send', 'EXPIRED', `${signature} did not land before its blockhash expired`, true, 5_000);
+  }
   if (out.confirmation !== 'confirmed') throw unconfirmed(signature);
+  // A failure seen only at `processed` can still land on another fork.
+  if (notes !== null && out.err !== null && (await fateOf(s.rpc, note)) !== 'failed') throw unconfirmed(signature);
+  if (isRead(s.turn)) notes?.clear(signature);
   if (out.err !== null) throw refusalOf(out.err, out.landed?.logMessages ?? [], programs);
   return { signature, units: out.landed?.computeUnits ?? units, bytes, logs: out.landed?.logMessages ?? [] };
 }

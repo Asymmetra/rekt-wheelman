@@ -4,12 +4,13 @@
 import { join } from 'node:path';
 import { PublicKey, type Keypair } from '@solana/web3.js';
 import { parseUsdc, traderPda } from '@rekt-trading/1000x';
-import { balances, collect, DEFAULT_FUEL_SOL, fileStore, pendingOpens, sessionEnd, sessionStart, sessionStatus, USDC_MINT } from './account.ts';
+import { balances, collect, DEFAULT_FUEL_SOL, fileStore, sessionEnd, sessionStart, sessionStatus, USDC_MINT } from './account.ts';
 import { ata, createKnockoutClient, type KnockoutClient, type Side } from './client.ts';
 import { MARKETS, parseConfig, type Config, type Needs } from './config.ts';
 import { Refusal } from './errors.ts';
 import { log, setJournal } from './journal.ts';
 import { createMinuteClient, type MinuteClient } from './minute.ts';
+import { openNotes, type SendFacts, type Turn } from './opens.ts';
 import { Paper, readVenue, termsFor, type Venue } from './paper.ts';
 import { priceSource, type PriceSource } from './prices.ts';
 import { guard, type Book } from './risk.ts';
@@ -34,6 +35,8 @@ export interface Args {
   allowance?: string;
   expires?: string;
   fuel?: number;
+  /** The MCP request behind the call; the CLI and the bot have none. */
+  turn?: Turn;
   /** A referrer's wallet (base58): the trade links the owner to it when the owner has no link yet. */
   referrer?: string;
 }
@@ -46,7 +49,7 @@ export interface Ctx {
   prices: PriceSource | null;
   rpcs: Map<string, Promise<Rpc>>;
   /** Tests replace the connection: everything above it (config, guard, envelope) runs as usual. */
-  connect?: (cfg: Config, game: Game, signer: Keypair | null, referrer?: PublicKey | null) => Promise<Handles>;
+  connect?: (cfg: Config, game: Game, signer: Keypair | null, referrer: PublicKey | null, facts: SendFacts) => Promise<Handles>;
 }
 
 export interface Handles {
@@ -79,13 +82,20 @@ export function referrerArg(a: Args): PublicKey | null {
   return k;
 }
 
-/** Parse what the command needs, and connect: the cluster is checked once per endpoint. */
-async function handles(ctx: Ctx, needs: Needs, game: Game = 'knockout', referrer: PublicKey | null = null): Promise<Handles> {
+/**
+ * Parse what the command needs, and connect: the cluster is checked once per endpoint. `send` says if the command may move
+ * money: without it nothing built from these handles can send, the collecting of payouts included.
+ */
+export async function handles(
+  ctx: Ctx, needs: Needs, send: boolean, game: Game = 'knockout', referrer: PublicKey | null = null, turn: Turn | null = null,
+): Promise<Handles> {
   const cfg = parseConfig(ctx.env, needs, ctx.strategies);
   setJournal(join(cfg.stateDir, 'journal.jsonl'));
   // An agent signs only with a session key; the owner's key never reaches it.
   const signer = ctx.agent ? cfg.session : (cfg.session ?? cfg.wallet);
-  if (ctx.connect !== undefined) return ctx.connect(cfg, game, signer, referrer);
+  const owner = cfg.owner ?? PublicKey.default;
+  const facts: SendFacts = { canSend: send, notes: send ? openNotes(cfg.notesDir, owner) : null, turn };
+  if (ctx.connect !== undefined) return ctx.connect(cfg, game, signer, referrer, facts);
   let rpc = ctx.rpcs.get(cfg.rpcUrl);
   if (rpc === undefined) {
     rpc = (async () => {
@@ -94,15 +104,12 @@ async function handles(ctx: Ctx, needs: Needs, game: Game = 'knockout', referrer
       return r;
     })();
     ctx.rpcs.set(cfg.rpcUrl, rpc);
+    rpc.catch(() => ctx.rpcs.delete(cfg.rpcUrl)); // the next call tries again
   }
-  const owner = cfg.owner ?? PublicKey.default;
-  const o = { rpc: await rpc, owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip, store: fileStore(cfg.stateDir), referrer,
-    ...(signer === null ? {} : { pending: pendingOpens(cfg.stateDir, signer.publicKey) }),
-    // An MCP client stops waiting for a tool after about a minute, and the agent then asks again: answer before that.
-    ...(ctx.agent ? { waitMs: 40_000 } : {}) };
+  const o = { rpc: await rpc, owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip, store: fileStore(cfg.stateDir), referrer, ...facts };
   return {
     cfg, rpc: o.rpc, owner, game, knockout: createKnockoutClient(o), minute: createMinuteClient(o),
-    sender: { rpc: o.rpc, payer: signer?.publicKey ?? owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip },
+    sender: { rpc: o.rpc, payer: signer?.publicKey ?? owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip, ...facts },
     venue: (market) => readVenue(o.rpc, market),
   };
 }
@@ -139,7 +146,7 @@ const intentOf = (a: Args): Spend =>
 // ---- read commands ----
 
 export async function markets(ctx: Ctx) {
-  const h = await handles(ctx, {});
+  const h = await handles(ctx, {}, false);
   const out = [];
   for (const symbol of MARKETS) {
     try {
@@ -160,7 +167,7 @@ export async function preview(ctx: Ctx, a: Args) {
   const market = marketArg(a);
   const side = sideArg(a);
   const usd = usdArg(a);
-  const h = await handles(ctx, {});
+  const h = await handles(ctx, {}, false);
   if (a.minute === true) {
     const p = await h.minute.preview({ market, side, usd });
     return {
@@ -177,13 +184,13 @@ export async function preview(ctx: Ctx, a: Args) {
 
 export async function positions(ctx: Ctx, a: Args) {
   if (a.paper === true) {
-    const h = await handles(ctx, {});
+    const h = await handles(ctx, {}, false);
     const { paper, save } = await paperAccount(h, a.market ?? h.cfg.market);
     await markPaper(ctx, paper);
     save();
     return paperView(paper);
   }
-  const h = await handles(ctx, { key: 'address' });
+  const h = await handles(ctx, { key: 'address' }, false);
   const [k, r, b, today] = await Promise.all([h.knockout.positions(), h.minute.rounds(), balances(h.rpc, h.owner, h.sender.payer), todayResult(h)]);
   return {
     owner: h.owner.toBase58(),
@@ -206,7 +213,7 @@ export async function open(ctx: Ctx, a: Args) {
   const intent = intentOf(a);
   const game: Game = intent.kind === 'round' ? 'minute' : 'knockout';
   if (a.paper === true) {
-    const h = await handles(ctx, { limits: true }, game);
+    const h = await handles(ctx, { limits: true }, false, game);
     const { paper, save } = await paperAccount(h, market);
     await markPaper(ctx, paper);
     check(intent, paper.book(paper.realizedSince(dayStart() * 1000)), h);
@@ -216,7 +223,7 @@ export async function open(ctx: Ctx, a: Args) {
     const p = paper.open.find((x) => x.id === id);
     return { paper: true, id, market, side: intent.side, stake: usdc(intent.stake), entryPrice: p?.entry ?? null, usdc: usdc(paper.cash) };
   }
-  const h = await handles(ctx, { limits: true, key: a.dryRun === true ? 'address' : 'signer' }, game, referrerArg(a));
+  const h = await handles(ctx, { limits: true, key: a.dryRun === true ? 'address' : 'signer' }, a.dryRun !== true, game, referrerArg(a), a.turn);
   if (a.dryRun !== true) needSigner(ctx, h);
   const live = new Live(h, market);
   await live.refresh();
@@ -236,7 +243,7 @@ export async function open(ctx: Ctx, a: Args) {
 export async function close(ctx: Ctx, a: Args) {
   if (a.id === undefined || !/^\d+$/.test(a.id)) throw bad('id must be a position id (its seq)');
   if (a.paper === true) {
-    const h = await handles(ctx, {});
+    const h = await handles(ctx, {}, false);
     const { paper, save } = await paperAccount(h, a.market ?? h.cfg.market);
     await markPaper(ctx, paper);
     paper.place([{ kind: 'close', id: a.id }], Date.now());
@@ -245,7 +252,7 @@ export async function close(ctx: Ctx, a: Args) {
     const c = closed.find((x) => x.id === a.id);
     return { paper: true, id: a.id, closed: c !== undefined, ...(c === undefined ? {} : { reason: c.reason, exitPrice: c.exit, payout: usdc(c.payout), pnl: usdc(c.pnl) }) };
   }
-  const h = await handles(ctx, { key: a.dryRun === true ? 'address' : 'signer' });
+  const h = await handles(ctx, { key: a.dryRun === true ? 'address' : 'signer' }, a.dryRun !== true, 'knockout', null, a.turn);
   if (a.dryRun === true) {
     const s = await transact(h.sender, await h.knockout.build.close(BigInt(a.id)), false);
     return { dryRun: true, simulated: true, units: s.units, bytes: s.bytes };
@@ -277,7 +284,7 @@ const durationS = (text: string | undefined): number => {
 };
 
 export async function sessionStartCommand(ctx: Ctx, a: Args) {
-  const h = await handles(ctx, { key: a.dryRun === true ? 'address' : 'owner' });
+  const h = await handles(ctx, { key: a.dryRun === true ? 'address' : 'owner' }, a.dryRun !== true);
   let allowance: bigint;
   try {
     allowance = parseUsdc(a.allowance ?? '');
@@ -296,13 +303,13 @@ export async function sessionStartCommand(ctx: Ctx, a: Args) {
 }
 
 export async function sessionStatusCommand(ctx: Ctx) {
-  const h = await handles(ctx, { key: 'address' });
+  const h = await handles(ctx, { key: 'address' }, false);
   const s = await sessionStatus(h.rpc, h.owner, h.cfg.session?.publicKey ?? null);
   return { ...s, remaining: s.remaining === null ? null : usdc(s.remaining) };
 }
 
 export async function sessionEndCommand(ctx: Ctx, a: Args) {
-  const h = await handles(ctx, { key: a.dryRun === true ? 'address' : 'owner' });
+  const h = await handles(ctx, { key: a.dryRun === true ? 'address' : 'owner' }, a.dryRun !== true);
   return sessionEnd({ ...h.sender, payer: h.owner, signer: h.cfg.wallet }, h.owner, h.cfg.session, h.cfg.sessionPath, a.dryRun !== true);
 }
 
@@ -314,7 +321,7 @@ export async function run(ctx: Ctx, a: Args, signal: AbortSignal) {
   const game = pre.strategy!.game;
   const live = a.paper !== true && a.dryRun !== true;
   if (live && pre.priceSource === 'replay') throw new Refusal('config', 'BAD_CONFIG', 'a replay is for paper mode: set PRICE_SOURCE=coinbase to trade live');
-  const h = await handles(ctx, { strategy: true, limits: true, key: live ? 'signer' : a.dryRun === true ? 'address' : undefined }, game);
+  const h = await handles(ctx, { strategy: true, limits: true, key: live ? 'signer' : a.dryRun === true ? 'address' : undefined }, live, game);
   const { cfg } = h;
   log('ready', { mode: a.paper ? 'paper' : a.dryRun ? 'dry-run' : 'live', strategy: cfg.strategy!.id, market: cfg.market, rpc: h.rpc.host, owner: cfg.owner?.toBase58() ?? 'none' });
   if (a.dryRun === true) return dryRun(h);

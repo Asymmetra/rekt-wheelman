@@ -27,8 +27,8 @@ test('the link rides in the trade when the owner has none, and is left out once 
   const accounts = new Map<string, AccountInfo<Buffer>>();
   const rpc = fakeRpc(accounts);
   (rpc.conn as unknown as { getAccountInfo: (k: PublicKey) => Promise<unknown> }).getAccountInfo = async (k: PublicKey) => accounts.get(k.toBase58()) ?? null;
-  assert.equal(await referrerToLink({ rpc, owner, signer: null }, false), null, 'no referrer given: nothing to link');
-  const to = await referrerToLink({ rpc, owner, signer: null, referrer }, false);
+  assert.equal(await referrerToLink({ rpc, owner }, false), null, 'no referrer given: nothing to link');
+  const to = await referrerToLink({ rpc, owner, referrer }, false);
   assert.ok(to !== null && to.equals(referrer));
 
   // Knockout first trade: [init_trader_account, set_referral, open]; a later trade: [set_referral, open].
@@ -43,13 +43,13 @@ test('the link rides in the trade when the owner has none, and is left out once 
   assert.deepEqual(linked([stub('init_player'), stub('open_round')], owner, to, 0).map((b) => b.name), ['set_referral', 'init_player', 'open_round']);
 
   accounts.set(referralLinkPda(owner).address.toBase58(), { data: Buffer.alloc(8), owner: new PublicKey(PROGRAM_ID), lamports: 1, executable: false });
-  const again = await referrerToLink({ rpc, owner, signer: null, referrer }, false);
+  const again = await referrerToLink({ rpc, owner, referrer }, false);
   assert.equal(again, null, 'a link is for life: a second one would refuse the trade, so it is left out');
   assert.deepEqual(linked([stub('open')], owner, again, 0).map((b) => b.name), ['open']);
 });
 
 test('a session key cannot carry the link, and the owner cannot refer itself', async () => {
   const rpc = fakeRpc();
-  await assert.rejects(referrerToLink({ rpc, owner, signer: Keypair.generate(), referrer }, true), (e: { code?: string }) => e.code === 'REFERRER_NEEDS_OWNER');
-  await assert.rejects(referrerToLink({ rpc, owner, signer: null, referrer: owner }, false), /cannot be the owner/);
+  await assert.rejects(referrerToLink({ rpc, owner, referrer }, true), (e: { code?: string }) => e.code === 'REFERRER_NEEDS_OWNER');
+  await assert.rejects(referrerToLink({ rpc, owner, referrer: owner }, false), /cannot be the owner/);
 });

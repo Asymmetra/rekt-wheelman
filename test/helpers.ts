@@ -8,6 +8,7 @@ import { MODE_COMMIT_OPEN, MODE_FEE_TERMS_ON, type ConfigView, type FeeTermsTabl
 import type { MinuteConfigView } from '@rekt-trading/1000x'; // Minute's API ships in the same package
 import type { Handles } from '../src/commands.ts';
 import type { Config } from '../src/config.ts';
+import type { SendFacts } from '../src/opens.ts';
 import type { Venue } from '../src/paper.ts';
 import { CLOCK, type Rpc } from '../src/rpc.ts';
 import type { Game } from '../src/strategies/index.ts';
@@ -59,13 +60,15 @@ export function fakeRpc(accounts = new Map<string, AccountInfo<Buffer>>(), simul
 }
 
 /** A two-instruction bundle, as a client's build.* returns one. */
-export const bundle = () => ({
+export const bundle = (opens = true) => ({
   instructions: [SystemProgram.transfer({ fromPubkey: Keypair.generate().publicKey, toPubkey: Keypair.generate().publicKey, lamports: 1 })],
-  computeUnits: 30_000,
+  computeUnits: 30_000, opens,
 });
 
+export const NO_SEND: SendFacts = { canSend: false, notes: null, turn: null };
+
 /** Handles with fake clients: what each records, and what each answers, is the test's to set. */
-export function fakeHandles(cfg: Config, game: Game, signer: Keypair | null, rpc: Rpc, calls: string[] = []): Handles {
+export function fakeHandles(cfg: Config, game: Game, signer: Keypair | null, rpc: Rpc, calls: string[] = [], facts: SendFacts = NO_SEND): Handles {
   const owner = cfg.owner ?? PublicKey.default;
   const knockout = {
     owner,
@@ -83,7 +86,7 @@ export function fakeHandles(cfg: Config, game: Game, signer: Keypair | null, rpc
     settlement: async () => null,
     open: async (orders: unknown) => {
       calls.push(`open ${JSON.stringify(orders, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`);
-      return { seq: 7n, seqs: [7n], signature: 'signature-open' };
+      return { seqs: [7n], signature: 'signature-open' };
     },
     close: async (seq: bigint) => {
       calls.push(`close ${seq}`);
@@ -103,7 +106,7 @@ export function fakeHandles(cfg: Config, game: Game, signer: Keypair | null, rpc
   };
   return {
     cfg, rpc, owner, game, knockout: knockout as never, minute: minute as never, venue: async () => venue(),
-    sender: { rpc, payer: signer?.publicKey ?? owner, signer, maxPriorityFee: 1000, tip: null },
+    sender: { rpc, payer: signer?.publicKey ?? owner, signer, maxPriorityFee: 1000, tip: null, ...facts },
   };
 }
 

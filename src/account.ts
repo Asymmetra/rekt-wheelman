@@ -1,6 +1,6 @@
 // The owner's wallet beyond trading: balances, collecting what is owed, session keys for agents,
 // and a local cache of settled transactions (they never change, so each is fetched once).
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Keypair, PublicKey, SystemProgram } from '@solana/web3.js';
 import {
@@ -11,7 +11,7 @@ import { minuteConfigPda, minuteIx, minutePlayerPda, minutePlayerTokenPda, minut
 import { ata, bundleOf, linked, referrerToLink, tokenAmount } from './client.ts';
 import { Refusal } from './errors.ts';
 import { MIN_SOL } from './risk.ts';
-import { CLOCK, transact, type PendingOpen, type PendingOpens, type Rpc, type Sender } from './rpc.ts';
+import { CLOCK, transact, type Rpc, type Sender } from './rpc.ts';
 
 // The SDK uses these types in an exported option but does not export them.
 export type FrozenStore = NonNullable<MemoReaderOptions['store']>;
@@ -125,7 +125,7 @@ export async function sessionStart(
     },
   }));
   // A referrer given: the owner's link rides here, after the book is made (the owner signs this transaction).
-  const to = await referrerToLink({ rpc: s.rpc, owner: me, signer: null, referrer }, false);
+  const to = await referrerToLink({ rpc: s.rpc, owner: me, referrer }, false);
   const bundle = bundleOf(linked(built, me, to, b === null ? 1 : 0));
   bundle.instructions.push(SystemProgram.transfer({ fromPubkey: me, toPubkey: key.publicKey, lamports: Math.round(plan.fuelSol * 1e9) }));
   if (send) {
@@ -179,29 +179,6 @@ export async function sessionEnd(s: Sender, owner: PublicKey, key: Keypair | nul
   const sent = await transact({ ...s, cosigners: key === null || fuel === 0 ? [] : [key] }, bundle, send);
   if (send && key !== null) rmSync(path, { force: true });
   return { ended: toBase58(delegate.delegate), returnedSol: fuel / 1e9, signature: sent.signature, units: sent.units };
-}
-
-/** The open whose end is not known yet, in one file a signing key: written before the send, so a crash or a restart keeps it. */
-export function pendingOpens(dir: string, signer: PublicKey): PendingOpens {
-  const file = join(dir, `pending-open-${signer.toBase58()}.json`);
-  return {
-    get() {
-      if (!existsSync(file)) return null;
-      try {
-        const p = JSON.parse(readFileSync(file, 'utf8')) as PendingOpen;
-        if (typeof p.signature === 'string' && Number.isSafeInteger(p.lastValidBlockHeight)) return p;
-      } catch {
-        // refused below: an open may be out there, and this file was the only note of it
-      }
-      throw new Refusal('send', 'PENDING_UNREADABLE', `${file} cannot be read: check your positions, then delete it`);
-    },
-    set(p) {
-      if (p === null) return rmSync(file, { force: true });
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(`${file}.new`, JSON.stringify(p));
-      renameSync(`${file}.new`, file);
-    },
-  };
 }
 
 /** Settled transactions on disk, one JSON line each, so a restart reads none of them twice. */

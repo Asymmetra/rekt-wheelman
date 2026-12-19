@@ -18,8 +18,14 @@ export interface Broker {
   book(todayPnl: bigint): Book;
   /** Called right before money moves: a live broker reads the chain again. */
   beforeAct(): Promise<void>;
-  /** Carry out the allowed intents. Returns the time until which no new intent is sent (0: none). */
-  execute(intents: Intent[], now: number): Promise<number>;
+  /** Carry out the allowed intents. Returns until when each kind waits. */
+  execute(intents: Intent[], now: number): Promise<Hold>;
+}
+
+/** Until when (in ms) no open and no close is sent; 0 is none. Apart, so a refused open never holds a close. */
+export interface Hold {
+  open: number;
+  close: number;
 }
 
 /** The slow read that backs up the stream: the bot reads its accounts at least this often. */
@@ -35,7 +41,7 @@ export async function trade(o: {
   const lastRefusal = new Map<string, number>();
   let todayPnl = o.todayPnl ?? 0n;
   let lastEval = 0;
-  let holdUntil = 0;
+  const hold: Hold = { open: 0, close: 0 };
   let day: number | null = null;
   for await (const tick of o.source.ticks([o.market], o.signal)) {
     if (tick.market !== o.market) continue;
@@ -55,8 +61,8 @@ export async function trade(o: {
       priceAgo: (s) => history.priceAgo(tick.time, s), range: (s) => history.range(tick.time, s),
       positions: o.broker.positions(), params: o.params, memory,
     };
-    const intents = o.strategy.onTick(ctx);
-    if (intents.length === 0 || tick.time < holdUntil) continue;
+    const intents = o.strategy.onTick(ctx).filter((i) => tick.time >= (i.kind === 'close' ? hold.close : hold.open));
+    if (intents.length === 0) continue;
 
     await o.broker.beforeAct();
     const verdict = guard(intents, o.broker.book(todayPnl), o.limits);
@@ -65,7 +71,11 @@ export async function trade(o: {
       lastRefusal.set(r.why, tick.time);
       log('risk-refused', { intent: r.intent.kind, why: r.why });
     }
-    if (verdict.allowed.length > 0) holdUntil = Math.max(holdUntil, await o.broker.execute(verdict.allowed, tick.time));
+    if (verdict.allowed.length > 0) {
+      const h = await o.broker.execute(verdict.allowed, tick.time);
+      hold.open = Math.max(hold.open, h.open);
+      hold.close = Math.max(hold.close, h.close);
+    }
   }
 }
 
@@ -116,15 +126,16 @@ export class Live implements Broker {
     await this.refresh();
   }
 
-  async execute(intents: Intent[], now: number): Promise<number> {
-    let hold = 0;
+  async execute(intents: Intent[], now: number): Promise<Hold> {
+    const hold: Hold = { open: 0, close: 0 };
     for (const batch of batches(intents)) {
       try {
         log('sent', { ...(await sendBatch(this.h, this.market, batch)) });
       } catch (e) {
         if (!(e instanceof Refusal)) throw e;
         log('refused', { category: e.category, code: e.code, message: e.message, retryable: e.retryable });
-        hold = Math.max(hold, now + e.waitMs);
+        const kind = batch[0]!.kind === 'close' ? 'close' : 'open';
+        hold[kind] = Math.max(hold[kind], now + e.waitMs);
       }
     }
     this.dirty = true;
@@ -154,7 +165,7 @@ export class Live implements Broker {
         this.ended.delete(id);
       }
     }
-    if (b.owed + b.custody > 0n && Date.now() - this.lastCollect > 300_000) {
+    if (this.h.sender.canSend && b.owed + b.custody > 0n && Date.now() - this.lastCollect > 300_000) {
       this.lastCollect = Date.now();
       try {
         const c = await collect(this.h.sender, this.h.owner, true);
@@ -199,15 +210,17 @@ function batches(intents: Intent[]): Intent[][] {
 
 const orderOf = (market: string, i: Extract<Intent, { kind: 'open' }>): Order => ({ market, side: i.side, usd: i.stake, target: i.takeProfitX, timer: i.timerS });
 
+const NO_ID = { note: 'it landed, but its receipt could not be read: read your positions for its id' };
+
 /** Send one batch of intents: one transaction. */
 export async function sendBatch(h: Handles, market: string, batch: Intent[]) {
   const first = batch[0]!;
   if (first.kind === 'close') return { what: 'close', id: first.id, ...(await h.knockout.close(BigInt(first.id))) };
   if (first.kind === 'round') {
     const r = await h.minute.round({ market, side: first.side, usd: first.stake });
-    return { what: 'round', seq: r.seq.toString(), signature: r.signature };
+    return { what: 'round', seq: r.seq === null ? null : r.seq.toString(), signature: r.signature, ...(r.seq === null ? NO_ID : {}) };
   }
   const orders = batch.filter((i) => i.kind === 'open').map((i) => orderOf(market, i));
   const opened = await h.knockout.open(orders);
-  return { what: 'open', signature: opened.signature, seqs: opened.seqs.map(String) };
+  return { what: 'open', signature: opened.signature, seqs: opened.seqs.map(String), ...(opened.seqs.length === 0 ? NO_ID : {}) };
 }
