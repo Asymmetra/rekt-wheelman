@@ -6,7 +6,7 @@ import {
   type AddressLookupTableAccount, type Keypair, type TransactionInstruction,
 } from '@solana/web3.js';
 import {
-  MINUTE_PROGRAM_ID, PACKET_LIMIT_BYTES, PROGRAM_ID, confirmSignature, connectionSignatureReader, errorForCode, errorReadings, minuteErrorForCode,
+  MINUTE_PROGRAM_ID, PACKET_LIMIT_BYTES, PROGRAM_ID, confirmSignature, connectionSignatureReader, encodeBase58, errorForCode, errorReadings, minuteErrorForCode,
   programErrorCode,
   type Confirmation,
 } from '@rekt-trading/1000x';
@@ -20,7 +20,10 @@ export const CLOCK = new PublicKey('SysvarC1ock11111111111111111111111111111111'
 const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
 const ATTEMPTS = 5;
 
-/** An endpoint that failed 5 times. Nothing was sent by the failing call, so it is retryable. */
+/**
+ * An endpoint that failed 5 times. Retryable: every READ is. A failed send is not proof that nothing was sent (the endpoint
+ * can take the bytes and lose the answer), so `sendAndConfirm` never lets this out once a transaction is signed for sending.
+ */
 export class RpcExhausted extends Refusal {
   constructor(message: string) {
     super('rpc', 'RPC_UNAVAILABLE', message, true, 60_000);
@@ -146,29 +149,69 @@ async function priorityFee(rpc: Rpc, writable: PublicKey[], max: number): Promis
  * Send signed bytes with maxRetries 0, send the same bytes again every 2 s, and stop when the
  * cluster confirms the signature or the blockhash expires (judged by getEpochInfo's block height).
  */
-async function sendAndConfirm(rpc: Rpc, tx: VersionedTransaction, lastValidBlockHeight: number): Promise<{ signature: string; out: Confirmation }> {
+async function sendAndConfirm(rpc: Rpc, tx: VersionedTransaction, signature: string, lastValidBlockHeight: number, waitMs: number): Promise<Confirmation> {
   const bytes = tx.serialize();
   const options = { skipPreflight: true, maxRetries: 0 } as const;
-  const signature = await rpc.send.sendRawTransaction(bytes, options);
+  // A send that fails may still have arrived: only the chain says. Go on to ask it, and keep sending the same bytes.
+  const first = rpc.send.sendRawTransaction(bytes, options).catch((e: unknown) => log('send-answer-lost', { signature, message: redact(e instanceof Error ? e.message : String(e)) }));
   let done = false;
-  const again = (async () => {
+  void (async () => {
+    await first;
     while (!done) {
       await sleep(2000);
       if (!done) await rpc.send.sendRawTransaction(bytes, options).catch(() => undefined);
     }
   })();
   try {
-    const out = await confirmSignature(connectionSignatureReader(rpc.conn), signature, lastValidBlockHeight, {
-      waitMs: 150_000,
+    return await confirmSignature(connectionSignatureReader(rpc.conn), signature, lastValidBlockHeight, {
+      waitMs,
       pollMs: 1000,
       heightAfterMs: 30_000,
       heightEveryMs: 5000,
     });
-    return { signature, out };
+  } catch (e) {
+    throw unconfirmed(signature, e instanceof Error ? ` (${redact(e.message)})` : '');
   } finally {
-    done = true;
-    await again;
+    done = true; // the loop above never rejects and sends nothing more: the answer does not wait for it
   }
+}
+
+const unconfirmed = (signature: string, why = '') =>
+  new Refusal('send', 'UNCONFIRMED', `${signature} is not confirmed${why}: read your positions before you send again`, false, 60_000);
+
+/** An open that was sent and whose end is not known yet. Kept outside the process, so a restart still knows it. */
+export interface PendingOpen {
+  signature: string;
+  lastValidBlockHeight: number;
+}
+export interface PendingOpens {
+  get(): PendingOpen | null;
+  set(p: PendingOpen | null): void;
+}
+
+/**
+ * Before another open: what became of the last one whose answer was lost? Landed: say so once, and open nothing, because the
+ * caller may be repeating it. Failed or expired: it can never open anything, go on. Not known: refuse.
+ */
+async function settlePending(rpc: Rpc, pending: PendingOpens): Promise<void> {
+  const p = pending.get();
+  if (p === null) return;
+  // The height first: a signature absent AFTER its last valid block has passed can never land.
+  let height: number;
+  let status;
+  try {
+    height = (await rpc.conn.getEpochInfo('confirmed')).blockHeight ?? 0;
+    status = (await rpc.conn.getSignatureStatuses([p.signature], { searchTransactionHistory: true })).value[0] ?? null;
+  } catch (e) {
+    throw unconfirmed(p.signature, ` (an earlier open; ${redact(e instanceof Error ? e.message : String(e))})`);
+  }
+  if (status === null && height <= p.lastValidBlockHeight) throw unconfirmed(p.signature, ' (an earlier open)');
+  if (status !== null && status.err === null) {
+    if (status.confirmationStatus === 'processed') throw unconfirmed(p.signature, ' (an earlier open)');
+    pending.set(null);
+    throw new Refusal('send', 'EARLIER_OPEN_LANDED', `an earlier open, ${p.signature}, landed after its answer was lost. Nothing was sent now. Read your positions; open again only if you want one more`, false, 5_000);
+  }
+  pending.set(null);
 }
 
 /** Who pays and signs a transaction, and what it may spend on fees. */
@@ -182,6 +225,10 @@ export interface Sender {
   cosigners?: Keypair[];
   maxPriorityFee: number;
   tip: { lamports: number; account: PublicKey } | null;
+  /** Where an open is written down before it is sent, until its end is known. */
+  pending?: PendingOpens;
+  /** How long to wait for a confirmation, in ms (150 s). An agent's client gives up sooner than that. */
+  waitMs?: number;
 }
 
 /** Instructions and the compute units they need. */
@@ -189,6 +236,8 @@ export interface Bundle {
   instructions: TransactionInstruction[];
   computeUnits: number;
   lookupTables?: AddressLookupTableAccount[];
+  /** It opens a position or a round: never sent while an earlier open is unresolved. */
+  opens?: boolean;
 }
 
 export interface Sent {
@@ -207,6 +256,8 @@ const WAIT: Record<string, number> = { immediately: 5_000, 'after-state-changes'
  * by the cluster. A refusal at any step throws a Refusal; nothing is sent after a failed simulation.
  */
 export async function transact(s: Sender, bundle: Bundle, send: boolean): Promise<Sent> {
+  const pending = send && bundle.opens === true ? s.pending : undefined;
+  if (pending !== undefined) await settlePending(s.rpc, pending);
   const writable = [...new Set(bundle.instructions.flatMap((x) => x.keys.filter((k) => k.isWritable).map((k) => k.pubkey.toBase58())))];
   const fee = await priorityFee(s.rpc, writable.map((k) => new PublicKey(k)), s.maxPriorityFee);
   const list = [
@@ -233,13 +284,17 @@ export async function transact(s: Sender, bundle: Bundle, send: boolean): Promis
   if (!send) return { signature: null, units, bytes, logs: sim.value.logs ?? [] };
   if (s.signer === null) throw new Refusal('config', 'NO_SIGNER', 'there is no key to sign with');
 
-  const { signature, out } = await sendAndConfirm(s.rpc, tx, hash.lastValidBlockHeight);
+  const signature = encodeBase58(tx.signatures[0]!); // known before the send
+  // Another open of this wallet may have been written down while this one was built: one at a time.
+  const other = pending?.get() ?? null;
+  if (other !== null) throw unconfirmed(other.signature, ' (an earlier open)');
+  pending?.set({ signature, lastValidBlockHeight: hash.lastValidBlockHeight });
   blockhashes.delete(s.rpc);
+  const out = await sendAndConfirm(s.rpc, tx, signature, hash.lastValidBlockHeight, s.waitMs ?? 150_000);
+  if (out.confirmation === 'expired' || out.confirmation === 'confirmed') pending?.set(null);
   // An expired blockhash with no landing can never land: a resend is safe. An unknown is not.
   if (out.confirmation === 'expired') throw new Refusal('send', 'EXPIRED', `${signature} did not land before its blockhash expired`, true, 5_000);
-  if (out.confirmation !== 'confirmed') {
-    throw new Refusal('send', 'UNCONFIRMED', `${signature} is not confirmed: read your positions before you send again`, false, 60_000);
-  }
+  if (out.confirmation !== 'confirmed') throw unconfirmed(signature);
   if (out.err !== null) throw refusalOf(out.err, out.landed?.logMessages ?? [], programs);
   return { signature, units: out.landed?.computeUnits ?? units, bytes, logs: out.landed?.logMessages ?? [] };
 }

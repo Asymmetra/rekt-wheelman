@@ -42,6 +42,9 @@ export interface KnockoutClientOptions {
    * has no link yet. The owner signs the link, so a session key cannot carry it. A link is for life.
    */
   referrer?: PublicKey | null;
+  /** Where an open is written down until its end is known, and how long to wait for that: see `Sender`. */
+  pending?: Sender['pending'];
+  waitMs?: number;
 }
 
 /**
@@ -151,7 +154,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
   const book = traderPda(owner).address;
   const session = o.signer !== null && !o.signer.publicKey.equals(owner);
   const authority = o.signer?.publicKey ?? owner;
-  const sender: Sender = { rpc: o.rpc, payer: authority, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null };
+  const sender: Sender = { rpc: o.rpc, payer: authority, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, pending: o.pending, waitMs: o.waitMs };
   const reader = memoReader(connectionReader(o.rpc.conn), o.store === undefined ? {} : { store: o.store });
   let vaultToken: Promise<{ address: PublicKey; mint: PublicKey }> | null = null;
 
@@ -372,5 +375,6 @@ export function bundleOf(built: BuiltInstruction[], unmeasured = 200_000): Bundl
     }
   };
   const instructions: TransactionInstruction[] = built.map(ourInstruction);
-  return { instructions, computeUnits: built.reduce((s, b) => s + units(b.name), 0) };
+  // By the instruction's name, so a new kind of open is covered without anyone remembering to say so.
+  return { instructions, computeUnits: built.reduce((s, b) => s + units(b.name), 0), opens: built.some((b) => b.name.startsWith('open')) };
 }

@@ -87,15 +87,15 @@ and holds no model key.
 
 - **Session keys.** `wheelman session start --allowance 20 --expires 24h` (signed by the owner,
   once) authorises a freshly generated key to trade for the owner's wallet: at most the allowance in USDC, until
-  the expiry. It also creates the owner's book when there is none and sends the key 0.01 SOL for its
+  the expiry. It also creates the owner's book when there is none and sends the key 0.02 SOL for its
   own fees (`--fuel`). The key is written to `wallets/session-keypair.json` (mode 600) before the
   transaction is sent. The command prints the two settings the agent needs: `OWNER` and
   `SESSION_KEYPAIR_PATH`. `wheelman session end` (the owner) ends it, drops the allowance and
-  returns the key's SOL. The owner's key never goes to the agent.
+  returns the key's SOL. The owner's key never goes to the agent. For Minute rounds, the owner plays one round first.
 - **MCP.** `wheelman mcp --env agent.env` serves `markets`, `preview`, `positions` and
   `session_status`. With a session key configured it adds `open` and `close`, signed by the
-  session key; with `--paper` it adds them as paper-only, and `positions` shows the paper account.
-  It never signs with the owner's key.
+  session key; with `--paper` it adds them as paper-only, and `positions` shows the paper account;
+  with `--dry-run` it adds them as simulations on mainnet that send nothing. It never signs with the owner's key.
 
   | client | how to add it |
   |---|---|
@@ -104,7 +104,7 @@ and holds no model key.
   | Cursor | in `.cursor/mcp.json`: `{"mcpServers": {"wheelman": {"command": "wheelman", "args": ["mcp", "--env", "/path/to/agent.env"]}}}` |
 
   From a clone without `npm link`, the command is `node /path/to/wheelman/src/cli.ts` in place of
-  `wheelman`. Add `--paper` after `mcp` for paper trading.
+  `wheelman`. Add `--paper` or `--dry-run` after `mcp` for a server that cannot send.
 
   `agent.env` holds `RPC_URL`, `OWNER`, `SESSION_KEYPAIR_PATH` and the risk limits, and no owner key.
 - **Skill.** `skills/wheelman/SKILL.md` teaches an agent the CLI: copy the folder into your agent's
@@ -114,6 +114,9 @@ and holds no model key.
 
 - **An open is an order.** The venue fills it at its own next price, after a short delay, or returns
   the whole stake. Wheelman needs prices only for a strategy's signal and for paper fills.
+- **A lost answer never becomes a second position.** Wheelman writes an open down before it sends it. If the
+  answer is lost (`UNCONFIRMED`), the next open first asks the chain about that one: `EARLIER_OPEN_LANDED` means it
+  landed and nothing was sent now, so read `positions` before another open.
 - **The venue closes positions.** A position ends at its barrier (the stake is gone), at its
   take-profit, at its timer, or after a close request. The venue's keepers send every close. A
   Minute round runs on Minute's clock and has no early close.

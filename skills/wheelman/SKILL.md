@@ -20,7 +20,7 @@ Send the same command again only when `retryable` is `true`: then a resend canno
 position. On `false`, read `message`, change something, or ask the user. Categories: `config` (fix the
 arguments or the settings), `risk` (a limit the user set), `venue` (the program refused; `code` is its
 error name, read against the program that failed, since the programs reuse numbers; a code of another program is
-`PROGRAM_ERROR_<n>`, its program id in `message`), `rpc`, `send` (`UNCONFIRMED`: run `positions` before anything else), `session`, `paper`.
+`PROGRAM_ERROR_<n>`, its program id in `message`), `rpc`, `send` (`UNCONFIRMED` and `EARLIER_OPEN_LANDED`: run `positions` before anything else), `session`, `paper`.
 
 ## Rules
 
@@ -61,7 +61,7 @@ price fills it, so `entryPrice` is `null` for a moment. A Minute round has no ea
 2. The agent's settings file holds `RPC_URL`, `OWNER`, `SESSION_KEYPAIR_PATH` and the risk limits, and
    no owner key. Pass it with `--env <file>`.
 3. The same commands are MCP tools: `wheelman mcp --env <file>` (add `--paper` for paper-only
-   trading tools; `positions` then shows the paper account).
+   trading tools; `positions` then shows the paper account; or `--dry-run` for tools that only simulate on mainnet).
 
 To install this skill, copy the `skills/wheelman` folder into your agent's skills folder: Claude Code
 reads `~/.claude/skills/`, Codex reads `~/.codex/skills/`, Cursor reads `~/.cursor/skills/`.

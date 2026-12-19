@@ -8,7 +8,7 @@ import type { AccountInfo } from '@solana/web3.js';
 import { USDC_MINT } from '../src/account.ts';
 import { ata } from '../src/client.ts';
 import { makeCtx, type Ctx } from '../src/commands.ts';
-import { serve } from '../src/mcp.ts';
+import { serve, type Mode } from '../src/mcp.ts';
 import { fakeHandles, fakeRpc, keypairFile, tempDir, tokenAccount } from './helpers.ts';
 
 const dir = tempDir('mcp-');
@@ -28,12 +28,12 @@ async function ctxWith(env: Record<string, string>): Promise<Ctx> {
 }
 
 /** Send requests on stdin, read the answers by id. */
-async function talk(ctx: Ctx, paper: boolean, requests: unknown[]): Promise<Map<unknown, any>> {
+async function talk(ctx: Ctx, mode: Mode, requests: unknown[]): Promise<Map<unknown, any>> {
   const input = new PassThrough();
   const output = new PassThrough();
   let out = '';
   output.on('data', (d) => (out += d));
-  const done = serve(ctx, { paper, input, output });
+  const done = serve(ctx, { mode, input, output });
   for (const r of requests) input.write(`${typeof r === 'string' ? r : JSON.stringify(r)}\n`);
   input.end();
   await done;
@@ -44,7 +44,7 @@ const call = (id: number, name: string, args: Record<string, unknown> = {}) => (
 const envelope = (answer: any) => JSON.parse(answer.result.content[0].text);
 
 test('initialize, ping, notifications and protocol errors', async () => {
-  const a = await talk(await ctxWith({}), false, [
+  const a = await talk(await ctxWith({}), 'live', [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'ping' },
@@ -64,14 +64,14 @@ test('initialize, ping, notifications and protocol errors', async () => {
 
 test('read tools by default; the owner\'s key alone adds no trading tool', async () => {
   for (const env of [{}, { KEYPAIR_PATH: owner.path }] as Record<string, string>[]) {
-    const tools = (await talk(await ctxWith(env), false, [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }])).get(1).result.tools;
+    const tools = (await talk(await ctxWith(env), 'live', [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }])).get(1).result.tools;
     assert.deepEqual(tools.map((t: any) => t.name), ['markets', 'preview', 'positions', 'session_status']);
     assert.ok(tools.every((t: any) => t.annotations.readOnlyHint === true && t.inputSchema.type === 'object'));
   }
 });
 
 test('every read tool answers with the envelope', async () => {
-  const a = await talk(await ctxWith({ OWNER: owner.key.publicKey.toBase58() }), false, [
+  const a = await talk(await ctxWith({ OWNER: owner.key.publicKey.toBase58() }), 'live', [
     call(1, 'markets'), call(2, 'preview', { market: 'BTC', side: 'long', usd: '1', target: 2 }), call(3, 'positions'), call(4, 'session_status'),
     call(5, 'preview', { market: 'BTC', side: 'up', usd: '1' }), call(6, 'open', { market: 'BTC', side: 'long', usd: '1' }),
   ]);
@@ -87,31 +87,31 @@ test('every read tool answers with the envelope', async () => {
 
 test('--paper adds open and close, and they trade on paper only', async () => {
   const ctx = await ctxWith({});
-  const a = await talk(ctx, true, [
+  const a = await talk(ctx, 'paper', [
     { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     call(2, 'open', { market: 'BTC', side: 'long', usd: '1', target: 2, paper: false }),
   ]);
   assert.deepEqual(a.get(1).result.tools.map((t: any) => t.name), ['markets', 'preview', 'positions', 'session_status', 'open', 'close']);
   const opened = envelope(a.get(2));
   assert.deepEqual([opened.ok, opened.data.paper, opened.data.id], [true, true, '1']);
-  const closed = await talk(ctx, true, [call(3, 'close', { id: '1' })]);
+  const closed = await talk(ctx, 'paper', [call(3, 'close', { id: '1' })]);
   assert.equal(envelope(closed.get(3)).data.closed, true);
 });
 
 test('on a --paper server, positions shows the paper account without being asked', async () => {
   const ctx = await ctxWith({ OWNER: owner.key.publicKey.toBase58() });
-  await talk(ctx, true, [call(1, 'open', { market: 'BTC', side: 'long', usd: '1', target: 2 })]);
+  await talk(ctx, 'paper', [call(1, 'open', { market: 'BTC', side: 'long', usd: '1', target: 2 })]);
   for (const asked of [{}, { paper: false }]) {
-    const shown = envelope((await talk(ctx, true, [call(2, 'positions', asked)])).get(2));
+    const shown = envelope((await talk(ctx, 'paper', [call(2, 'positions', asked)])).get(2));
     assert.equal(shown.data.paper, true);
     assert.deepEqual(shown.data.positions.map((p: any) => p.id), ['1']);
   }
-  const real = envelope((await talk(ctx, false, [call(3, 'positions')])).get(3));
+  const real = envelope((await talk(ctx, 'live', [call(3, 'positions')])).get(3));
   assert.equal(real.data.balances.usdc, '50.000000', 'without --paper, positions is still the wallet');
 });
 
 test('with a session key, open and close trade live, signed by the session', async () => {
-  const a = await talk(await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() }), false, [
+  const a = await talk(await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() }), 'live', [
     { jsonrpc: '2.0', id: 1, method: 'tools/list' }, call(2, 'open', { market: 'BTC', side: 'long', usd: '1' }), call(3, 'close', { id: '7' }),
   ]);
   const tools = a.get(1).result.tools;
@@ -121,11 +121,25 @@ test('with a session key, open and close trade live, signed by the session', asy
 });
 
 test('--paper wins over a session key: open and close stay paper-only', async () => {
-  const a = await talk(await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() }), true, [
+  const a = await talk(await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() }), 'paper', [
     { jsonrpc: '2.0', id: 1, method: 'tools/list' }, call(2, 'open', { market: 'BTC', side: 'long', usd: '1', target: 2, paper: false }),
   ]);
   assert.match(a.get(1).result.tools.find((t: any) => t.name === 'open').description, /Paper only/);
   assert.equal(envelope(a.get(2)).data.paper, true);
+});
+
+test('--dry-run wins over a session key: open and close only simulate, whatever the agent asks', async () => {
+  const calls: string[] = [];
+  const ctx = await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() });
+  const connect = ctx.connect!;
+  ctx.connect = async (cfg, game, signer) => ({ ...(await connect(cfg, game, signer, null)), ...fakeHandles(cfg, game, signer, fakeRpc(accounts), calls) });
+  const a = await talk(ctx, 'dry-run', [
+    { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    call(2, 'open', { market: 'BTC', side: 'long', usd: '1', dry_run: false, paper: true }), call(3, 'open', { market: 'BTC', side: 'long', usd: '1', minute: true }), call(4, 'close', { id: '7' }),
+  ]);
+  for (const t of a.get(1).result.tools.filter((x: any) => ['open', 'close'].includes(x.name))) assert.match(t.description, /Dry run only/);
+  for (const id of [2, 3, 4]) assert.deepEqual([envelope(a.get(id)).data.dryRun, envelope(a.get(id)).data.simulated], [true, true]);
+  assert.deepEqual(calls.filter((c) => /^(open|close|round)/.test(c)), [], 'nothing reached a send');
 });
 
 test('the real server process writes nothing but JSON-RPC on stdout', async () => {

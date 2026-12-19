@@ -2,8 +2,8 @@
 // A round runs on Minute's own clock and has no early exit; the venue's keepers settle it.
 import { PublicKey, type AddressLookupTableAccount } from '@solana/web3.js';
 import {
-  PROGRAM_ID, assetId, collateralForTotal, configPda, connectionReader, decodeConfig, decodeFeeTermsTable, decodeMarket, decodeTraderAccount,
-  decodeVault, feeTermsTablePda, findBySeq, marketPda, memoReader, parseUsdc, priceAccountsFor,
+  CLOCK_SYSVAR_HEX, PROGRAM_ID, assetId, buildMinuteInstruction, collateralForTotal, configPda, connectionReader, decodeConfig, decodeFeeTermsTable, decodeMarket, decodeTraderAccount,
+  decodeVault, delegatePda, feeTermsTablePda, findBySeq, govTablePda, marketPda, memoReader, parseUsdc, priceAccountsFor,
   readTradeHistory, toBase58, toHex, vaultPda, type BuiltInstruction, type ClosedTrade, type ConfigView, type MarketView,
 } from '@rekt-trading/1000x';
 import {
@@ -43,6 +43,21 @@ export function openRoundAccounts(market: MarketView, config: ConfigView): strin
   return priceAccountsFor(market, config, 'open');
 }
 
+/**
+ * The instruction that opens a round. The owner's approval names the venue's delegate account, not the session key, so a
+ * session has its own: the venue moves the stake, within the session's window. It takes the owner's accounts with the owner's
+ * flags (the SDK marks the capital and fee-terms accounts writable there), then three of its own, in this order.
+ */
+export function openRoundIx(
+  owner: PublicKey, session: boolean, accounts: Parameters<typeof minuteIx.openRound>[0], round: Parameters<typeof minuteIx.openRound>[1], priced: string[],
+): BuiltInstruction {
+  const own = minuteIx.openRound(accounts, round, priced);
+  if (!session) return own;
+  const custody_bump = minutePlayerTokenPda(minutePlayerPda(owner).address).bump;
+  return buildMinuteInstruction('open_round_session', accounts, { ...round, custody_bump },
+    [...own.remaining, { address: toHex(delegatePda(owner).address), writable: true }, toHex(govTablePda().address), CLOCK_SYSVAR_HEX]);
+}
+
 export function createMinuteClient(o: KnockoutClientOptions) {
   const owner = o.owner;
   const player = minutePlayerPda(owner);
@@ -50,7 +65,7 @@ export function createMinuteClient(o: KnockoutClientOptions) {
   const custody = minutePlayerTokenPda(player.address).address;
   const session = o.signer !== null && !o.signer.publicKey.equals(owner);
   const signer = o.signer?.publicKey ?? owner;
-  const sender: Sender = { rpc: o.rpc, payer: signer, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null };
+  const sender: Sender = { rpc: o.rpc, payer: signer, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, pending: o.pending, waitMs: o.waitMs };
   const reader = memoReader(connectionReader(o.rpc.conn), o.store === undefined ? {} : { store: o.store });
   let lookupTables: AddressLookupTableAccount[] | null = null;
 
@@ -118,13 +133,10 @@ export function createMinuteClient(o: KnockoutClientOptions) {
         { book_slots: m.params.defaultBookSlots, round_slots: m.params.defaultRoundSlots, referrer: '00'.repeat(32) },
       ));
     }
-    // A session key pays, and spends the owner's USDC as the SPL delegate the owner approved.
-    built.push(minuteIx.openRound(
-      { ...accounts, payer: toHex(signer), player_wallet: toHex(owner), funder: toHex(signer), wallet_token: walletToken,
-        knockout_config: toHex(configPda().address), knockout_market: toHex(marketPda(assetId(order.market)).address), knockout_protocol_token: r.config.treasury },
-      { game_kind: 0, direction: order.side === 'long' ? 0 : 1, total_in: total, min_collateral_out: predicted },
-      openRoundAccounts(r.market, r.config),
-    ));
+    const round = { game_kind: 0, direction: order.side === 'long' ? 0 : 1, total_in: total, min_collateral_out: predicted };
+    const a = { ...accounts, payer: toHex(signer), player_wallet: toHex(owner), funder: toHex(signer), wallet_token: walletToken,
+      knockout_config: toHex(configPda().address), knockout_market: toHex(marketPda(assetId(order.market)).address), knockout_protocol_token: r.config.treasury };
+    built.push(openRoundIx(owner, session, a, round, openRoundAccounts(r.market, r.config)));
     // A round names Minute's accounts and the venue's: compile it against Minute's lookup table (frozen, read once).
     lookupTables ??= await (async () => {
       const t = (await o.rpc.conn.getAddressLookupTable(new PublicKey(toBase58(m.lookupTable)), { commitment: 'confirmed' })).value;

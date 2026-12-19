@@ -1,5 +1,7 @@
 // Every CLI command, through the real argument parser, configuration, risk guard and envelope.
 // Only the connection is fake (test/helpers.ts); nothing here touches a network.
+import { DEFAULT_FUEL_SOL } from '../src/account.ts';
+import { MIN_SOL } from '../src/risk.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
@@ -131,10 +133,13 @@ test('session start, status and end', async () => {
   const withBook = new Map([...funded, [traderPda(owner.key.publicKey).address.toBase58(), tokenAccount(0n)]]);
   const ctx = await ctxWith({ OWNER: owner.key.publicKey.toBase58() }, { accounts: withBook });
   const s = data(await run(ctx, 'session', 'start', '--allowance', '20', '--expires', '24h', '--dry-run'));
-  assert.deepEqual([s.allowance, s.expiresInS, s.fuelSol, s.signature, s.units], ['20.000000', 86_400, 0.01, null, 1234]);
+  assert.deepEqual([s.allowance, s.expiresInS, s.fuelSol, s.signature, s.units], ['20.000000', 86_400, DEFAULT_FUEL_SOL, null, 1234]);
   assert.match(error(await run(ctx, 'session', 'start', '--allowance', '20')).message, /owner's wallet/);
   assert.equal(error(await run(ctx, 'session', 'start', '--allowance', '20', '--expires', 'soon', '--dry-run')).code, 'BAD_ARGUMENT');
   assert.equal(error(await run(ctx, 'session', 'start', '--allowance', '20', '--expires', '10s', '--dry-run')).code, 'BAD_EXPIRY');
+  // A key funded with MIN_SOL alone is refused its second open by the risk guard.
+  assert.ok(DEFAULT_FUEL_SOL > MIN_SOL);
+  assert.equal(error(await run(ctx, 'session', 'start', '--allowance', '20', '--fuel', String(MIN_SOL), '--dry-run')).code, 'BAD_FUEL');
   assert.equal(data(await run(ctx, 'session', 'status')).state, 'none');
   assert.equal(error(await run(ctx, 'session', 'end', '--dry-run')).code, 'NO_SESSION');
   assert.equal(error(await run(ctx, 'session', 'pause')).code, 'BAD_ARGUMENT');

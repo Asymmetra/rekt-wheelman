@@ -4,7 +4,7 @@
 import { join } from 'node:path';
 import { PublicKey, type Keypair } from '@solana/web3.js';
 import { parseUsdc, traderPda } from '@rekt-trading/1000x';
-import { USDC_MINT, balances, collect, fileStore, sessionEnd, sessionStart, sessionStatus } from './account.ts';
+import { balances, collect, DEFAULT_FUEL_SOL, fileStore, pendingOpens, sessionEnd, sessionStart, sessionStatus, USDC_MINT } from './account.ts';
 import { ata, createKnockoutClient, type KnockoutClient, type Side } from './client.ts';
 import { MARKETS, parseConfig, type Config, type Needs } from './config.ts';
 import { Refusal } from './errors.ts';
@@ -96,7 +96,10 @@ async function handles(ctx: Ctx, needs: Needs, game: Game = 'knockout', referrer
     ctx.rpcs.set(cfg.rpcUrl, rpc);
   }
   const owner = cfg.owner ?? PublicKey.default;
-  const o = { rpc: await rpc, owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip, store: fileStore(cfg.stateDir), referrer };
+  const o = { rpc: await rpc, owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip, store: fileStore(cfg.stateDir), referrer,
+    ...(signer === null ? {} : { pending: pendingOpens(cfg.stateDir, signer.publicKey) }),
+    // An MCP client stops waiting for a tool after about a minute, and the agent then asks again: answer before that.
+    ...(ctx.agent ? { waitMs: 40_000 } : {}) };
   return {
     cfg, rpc: o.rpc, owner, game, knockout: createKnockoutClient(o), minute: createMinuteClient(o),
     sender: { rpc: o.rpc, payer: signer?.publicKey ?? owner, signer, maxPriorityFee: cfg.maxPriorityFee, tip: cfg.tip },
@@ -284,7 +287,7 @@ export async function sessionStartCommand(ctx: Ctx, a: Args) {
   const ownerSender = { ...h.sender, payer: h.owner, signer: h.cfg.wallet };
   const maxStake = (await h.knockout.market(h.cfg.market)).stake.max;
   const r = await sessionStart(
-    ownerSender, h.owner, h.cfg.sessionPath, { allowance, seconds: durationS(a.expires), fuelSol: a.fuel ?? 0.01 }, a.dryRun !== true, maxStake, referrerArg(a),
+    ownerSender, h.owner, h.cfg.sessionPath, { allowance, seconds: durationS(a.expires), fuelSol: a.fuel ?? DEFAULT_FUEL_SOL }, a.dryRun !== true, maxStake, referrerArg(a),
   );
   return {
     ...r, allowance: usdc(r.allowance),

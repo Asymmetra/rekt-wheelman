@@ -24,7 +24,7 @@ const HELP = `wheelman <command> [arguments] [flags]
 flags
   -o json            print one JSON envelope
   --paper            simulated fills; sends nothing (open, close, positions, run, mcp)
-  --dry-run          build and simulate on mainnet; sends nothing (open, close, run, session)
+  --dry-run          build and simulate on mainnet; sends nothing (open, close, run, session, mcp)
   --target <x>       take-profit as a multiple of the stake (2 or more)
   --timer <s>        the position's own timer in seconds (26 or more)
   --minute           a Minute round instead of a Knockout position
@@ -32,7 +32,7 @@ flags
                      when the owner has no link yet (for life; the owner's key signs it)
   --market <m>       the market of a paper close or paper positions
   --allowance <usd>  session: the most it may spend          --expires <time>  session: 30m, 24h, 7d
-  --fuel <sol>       session: SOL for its fees (0.01)         --env <file>      load this file, not .env
+  --fuel <sol>       session: SOL for its fees (0.02)         --env <file>      load this file, not .env
   --yes, --force     setup: no prompts; replace .env`;
 
 const BOOLEAN = new Set(['paper', 'dry-run', 'minute', 'yes', 'force', 'help']);
@@ -141,7 +141,12 @@ async function main(argv: string[]): Promise<number> {
   const ctx = await cmd.makeCtx(process.env, p.words[0] === 'mcp');
   if (p.words[0] === 'mcp') {
     logToStderr(true);
-    await serve(ctx, { paper: p.flags.paper === true });
+    const [paper, dry] = [p.flags.paper === true, p.flags['dry-run'] === true];
+    if (paper && dry) {
+      console.error('config BAD_ARGUMENT: mcp takes --paper or --dry-run, not both');
+      return 2;
+    }
+    await serve(ctx, { mode: paper ? 'paper' : dry ? 'dry-run' : 'live' });
     return 0;
   }
   logToStderr(json);

@@ -1,6 +1,7 @@
 // A local MCP server on stdio: the CLI's commands as tools, each answering with the same envelope.
 // Read tools always. `open` and `close` only when a session key is configured (they then trade with
-// it, never with the owner's key), or with `wheelman mcp --paper` (they then trade on paper only).
+// it, never with the owner's key), or with `wheelman mcp --paper` (they then trade on paper only) or
+// `wheelman mcp --dry-run` (they then only simulate on mainnet).
 import { createInterface } from 'node:readline';
 import * as cmd from './commands.ts';
 import { MARKETS, parseConfig } from './config.ts';
@@ -49,8 +50,17 @@ const READ: Tool[] = [
     inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, openWorldHint: true }, run: (ctx) => cmd.sessionStatusCommand(ctx) },
 ];
 
-const trading = (paperOnly: boolean): Tool[] => {
-  const note = paperOnly ? ' Paper only: simulated fills, nothing is sent.' : ' Signed with the session key, inside its allowance and expiry, after the risk limits.';
+/** What every tool call of a server does, fixed when it starts. */
+export type Mode = 'live' | 'paper' | 'dry-run';
+
+const NOTE: Record<Mode, string> = {
+  live: ' Signed with the session key, inside its allowance and expiry, after the risk limits.',
+  paper: ' Paper only: simulated fills, nothing is sent.',
+  'dry-run': ' Dry run only: built and simulated on mainnet, nothing is sent.',
+};
+
+const trading = (mode: Mode): Tool[] => {
+  const note = NOTE[mode];
   return [
     { name: 'open', description: `Open a Knockout position (or a Minute round with minute: true).${note}`,
       inputSchema: { type: 'object', properties: { ...order, ...modes }, required: ['market', 'side', 'usd'] },
@@ -62,25 +72,27 @@ const trading = (paperOnly: boolean): Tool[] => {
 };
 
 /**
- * Every tool of a `--paper` server runs on the paper account, whatever the caller passes. It is forced here, for the whole
- * list, so `positions` shows what `open` did, and a tool added later cannot miss it.
+ * A `--paper` or `--dry-run` server runs every tool in that mode, whatever the caller passes. It is forced here, for the whole
+ * list, so `positions` shows what a paper `open` did, and a tool added later cannot send.
  */
-const onPaper = (tools: Tool[]): Tool[] => tools.map((t) => ({ ...t, run: (ctx, a) => t.run(ctx, { ...a, paper: true }) }));
+const FORCED = { paper: { paper: true, dry_run: false }, 'dry-run': { paper: false, dry_run: true } };
+const forced = (tools: Tool[], mode: keyof typeof FORCED): Tool[] => tools.map((t) => ({ ...t, run: (ctx, a) => t.run(ctx, { ...a, ...FORCED[mode] }) }));
 
-/** The tools this server offers: trading tools only with a session key, or on paper. `--paper` wins over a session key. */
-function toolsFor(ctx: cmd.Ctx, paper: boolean): Tool[] {
+/** The tools this server offers: trading tools only with a session key, on paper or in a dry run. `--paper` and `--dry-run` win over a session key. */
+function toolsFor(ctx: cmd.Ctx, mode: Mode): Tool[] {
+  if (mode !== 'live') return forced([...READ, ...trading(mode)], mode);
   let session = false;
   try {
     session = parseConfig(ctx.env, {}, ctx.strategies).session !== null;
   } catch {
     // a bad configuration still serves the read tools, which then say what is wrong
   }
-  return paper ? onPaper([...READ, ...trading(true)]) : session ? [...READ, ...trading(false)] : READ;
+  return session ? [...READ, ...trading('live')] : READ;
 }
 
-export async function serve(ctx: cmd.Ctx, o: { paper: boolean; input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream }): Promise<void> {
+export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream }): Promise<void> {
   const output = o.output ?? process.stdout;
-  const tools = toolsFor(ctx, o.paper);
+  const tools = toolsFor(ctx, o.mode);
   const send = (message: unknown) => output.write(`${redact(toJson(message))}\n`);
   const lines = createInterface({ input: o.input ?? process.stdin, crlfDelay: Infinity });
   const pending: Promise<void>[] = [];
