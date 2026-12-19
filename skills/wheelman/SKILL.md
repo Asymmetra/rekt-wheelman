@@ -60,8 +60,8 @@ price fills it, so `entryPrice` is `null` for a moment. A Minute round has no ea
    transaction, once and for life. A session key cannot make a link.
 2. The agent's settings file holds `RPC_URL`, `OWNER`, `SESSION_KEYPAIR_PATH` and the risk limits, and
    no owner key. Pass it with `--env <file>`.
-3. The same commands are MCP tools: `node src/cli.ts mcp --env <file>` (add `--paper` for paper-only
-   trading tools).
+3. The same commands are MCP tools: `wheelman mcp --env <file>` (add `--paper` for paper-only
+   trading tools; `positions` then shows the paper account).
 
 To install this skill, copy the `skills/wheelman` folder into your agent's skills folder: Claude Code
 reads `~/.claude/skills/`, Codex reads `~/.codex/skills/`, Cursor reads `~/.cursor/skills/`.

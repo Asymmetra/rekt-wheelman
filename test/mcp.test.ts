@@ -98,6 +98,18 @@ test('--paper adds open and close, and they trade on paper only', async () => {
   assert.equal(envelope(closed.get(3)).data.closed, true);
 });
 
+test('on a --paper server, positions shows the paper account without being asked', async () => {
+  const ctx = await ctxWith({ OWNER: owner.key.publicKey.toBase58() });
+  await talk(ctx, true, [call(1, 'open', { market: 'BTC', side: 'long', usd: '1', target: 2 })]);
+  for (const asked of [{}, { paper: false }]) {
+    const shown = envelope((await talk(ctx, true, [call(2, 'positions', asked)])).get(2));
+    assert.equal(shown.data.paper, true);
+    assert.deepEqual(shown.data.positions.map((p: any) => p.id), ['1']);
+  }
+  const real = envelope((await talk(ctx, false, [call(3, 'positions')])).get(3));
+  assert.equal(real.data.balances.usdc, '50.000000', 'without --paper, positions is still the wallet');
+});
+
 test('with a session key, open and close trade live, signed by the session', async () => {
   const a = await talk(await ctxWith({ SESSION_KEYPAIR_PATH: session.path, OWNER: owner.key.publicKey.toBase58() }), false, [
     { jsonrpc: '2.0', id: 1, method: 'tools/list' }, call(2, 'open', { market: 'BTC', side: 'long', usd: '1' }), call(3, 'close', { id: '7' }),

@@ -19,6 +19,16 @@ test('README lists every parameter of every strategy with its default', async ()
   }
 });
 
+test('README adds the MCP server with the installed command, which the npm package has (src/ is not in it)', () => {
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { bin: Record<string, string> };
+  const rows = readme.split('\n').filter((l) => /^ *\| (Claude Code|Codex|Cursor) \|/.test(l));
+  assert.equal(rows.length, 3);
+  for (const row of rows) {
+    assert.ok(!row.includes('src/'), row);
+    assert.ok(Object.keys(pkg.bin).some((b) => row.includes(`-- ${b} mcp`) || row.includes(`"${b}"`)), row);
+  }
+});
+
 test('.env.example lists exactly the variables the code reads', () => {
   const code = readdirSync('src', { recursive: true }).filter((f) => String(f).endsWith('.ts')).map((f) => readFileSync(`src/${f}`, 'utf8')).join('\n');
   const read = new Set([...code.matchAll(/(?:get|num|usdc|url|from|address|keypair)\('([A-Z][A-Z0-9_]+)'(?:, '([A-Z][A-Z0-9_]+)')?|(?:process\.env|env)\.([A-Z][A-Z0-9_]+)/g)].flatMap((m) => [m[1], m[2], m[3]].filter((x) => x !== undefined && !x.startsWith('PARAM_'))));

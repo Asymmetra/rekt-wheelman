@@ -42,7 +42,7 @@ const READ: Tool[] = [
   { name: 'preview', description: 'What an open costs and what it pays at its target and at its barrier, after every fee. Sends nothing.',
     inputSchema: { type: 'object', properties: order, required: ['market', 'side', 'usd'] }, annotations: { readOnlyHint: true, openWorldHint: true },
     run: (ctx, a) => cmd.preview(ctx, args(a)) },
-  { name: 'positions', description: 'The wallet\'s open positions and Minute rounds, its balances and today\'s result (paper: the paper account).',
+  { name: 'positions', description: 'The wallet\'s open positions and Minute rounds, its balances and today\'s result (the paper account with paper: true, and always on a --paper server).',
     inputSchema: { type: 'object', properties: { paper: modes.paper } }, annotations: { readOnlyHint: true, openWorldHint: true },
     run: (ctx, a) => cmd.positions(ctx, args(a)) },
   { name: 'session_status', description: 'Where the session key stands: active, expired or ended, what it may still spend, when it expires.',
@@ -50,17 +50,22 @@ const READ: Tool[] = [
 ];
 
 const trading = (paperOnly: boolean): Tool[] => {
-  const force = (a: Record<string, unknown>) => (paperOnly ? { ...a, paper: true } : a);
   const note = paperOnly ? ' Paper only: simulated fills, nothing is sent.' : ' Signed with the session key, inside its allowance and expiry, after the risk limits.';
   return [
     { name: 'open', description: `Open a Knockout position (or a Minute round with minute: true).${note}`,
       inputSchema: { type: 'object', properties: { ...order, ...modes }, required: ['market', 'side', 'usd'] },
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, run: (ctx, a) => cmd.open(ctx, args(force(a))) },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, run: (ctx, a) => cmd.open(ctx, args(a)) },
     { name: 'close', description: `Ask the venue to close a Knockout position by its id.${note}`,
       inputSchema: { type: 'object', properties: { id: { type: 'string', description: 'the position id (its seq)' }, market: order.market, ...modes }, required: ['id'] },
-      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, run: (ctx, a) => cmd.close(ctx, args(force(a))) },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, run: (ctx, a) => cmd.close(ctx, args(a)) },
   ];
 };
+
+/**
+ * Every tool of a `--paper` server runs on the paper account, whatever the caller passes. It is forced here, for the whole
+ * list, so `positions` shows what `open` did, and a tool added later cannot miss it.
+ */
+const onPaper = (tools: Tool[]): Tool[] => tools.map((t) => ({ ...t, run: (ctx, a) => t.run(ctx, { ...a, paper: true }) }));
 
 /** The tools this server offers: trading tools only with a session key, or on paper. `--paper` wins over a session key. */
 function toolsFor(ctx: cmd.Ctx, paper: boolean): Tool[] {
@@ -70,7 +75,7 @@ function toolsFor(ctx: cmd.Ctx, paper: boolean): Tool[] {
   } catch {
     // a bad configuration still serves the read tools, which then say what is wrong
   }
-  return paper ? [...READ, ...trading(true)] : session ? [...READ, ...trading(false)] : READ;
+  return paper ? onPaper([...READ, ...trading(true)]) : session ? [...READ, ...trading(false)] : READ;
 }
 
 export async function serve(ctx: cmd.Ctx, o: { paper: boolean; input?: NodeJS.ReadableStream; output?: NodeJS.WritableStream }): Promise<void> {

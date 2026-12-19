@@ -94,13 +94,17 @@ and holds no model key.
   returns the key's SOL. The owner's key never goes to the agent.
 - **MCP.** `wheelman mcp --env agent.env` serves `markets`, `preview`, `positions` and
   `session_status`. With a session key configured it adds `open` and `close`, signed by the
-  session key; with `--paper` it adds them as paper-only. It never signs with the owner's key.
+  session key; with `--paper` it adds them as paper-only, and `positions` shows the paper account.
+  It never signs with the owner's key.
 
   | client | how to add it |
   |---|---|
-  | Claude Code | `claude mcp add wheelman -- node /path/to/wheelman/src/cli.ts mcp --env /path/to/agent.env` |
-  | Codex | in `~/.codex/config.toml`: `[mcp_servers.wheelman]`, `command = "node"`, `args = ["/path/to/wheelman/src/cli.ts", "mcp", "--env", "/path/to/agent.env"]` |
-  | Cursor | in `.cursor/mcp.json`: `{"mcpServers": {"wheelman": {"command": "node", "args": ["/path/to/wheelman/src/cli.ts", "mcp", "--env", "/path/to/agent.env"]}}}` |
+  | Claude Code | `claude mcp add wheelman -- wheelman mcp --env /path/to/agent.env` |
+  | Codex | in `~/.codex/config.toml`: `[mcp_servers.wheelman]`, `command = "wheelman"`, `args = ["mcp", "--env", "/path/to/agent.env"]` |
+  | Cursor | in `.cursor/mcp.json`: `{"mcpServers": {"wheelman": {"command": "wheelman", "args": ["mcp", "--env", "/path/to/agent.env"]}}}` |
+
+  From a clone without `npm link`, the command is `node /path/to/wheelman/src/cli.ts` in place of
+  `wheelman`. Add `--paper` after `mcp` for paper trading.
 
   `agent.env` holds `RPC_URL`, `OWNER`, `SESSION_KEYPAIR_PATH` and the risk limits, and no owner key.
 - **Skill.** `skills/wheelman/SKILL.md` teaches an agent the CLI: copy the folder into your agent's
