@@ -5,10 +5,10 @@ import { Keypair, PublicKey, type AccountInfo } from '@solana/web3.js';
 import { FRESH_TRADER_ACCOUNT_BYTES, IDL, PROGRAM_ID, encodeValue, toHex, type ConfigView, type FrozenTx, type TransactionReader } from '@rekt-trading/1000x';
 import { USDC_MINT } from '../src/account.ts';
 import { ata } from '../src/client.ts';
-import { close, makeCtx, open, positions, run, type Ctx } from '../src/commands.ts';
+import { close, handles, makeCtx, open, positions, run, type Ctx } from '../src/commands.ts';
 import { Refusal } from '../src/errors.ts';
 import { settledSince, wholeReader, type HistoryConnection } from '../src/history.ts';
-import { Live, dayStart, todayResult, trade } from '../src/runner.ts';
+import { Live, settledToday, trade } from '../src/runner.ts';
 import { fakeHandles, fakeRpc, keypairFile, tempDir, tokenAccount } from './helpers.ts';
 
 const key = Keypair.generate().publicKey;
@@ -59,7 +59,7 @@ function world(w: World) {
       return all.slice(from, from + o.limit);
     },
     getFirstAvailableBlock: async () => w.first ?? 0,
-    getBlocks: async (a: number) => [a + 1],
+    getBlocks: async (a: number) => (a >= (w.first ?? 0) + 5000 ? [a + 1] : []), // the oldest ones are gone by now
     getBlockTime: async () => w.firstTime ?? null,
   } as unknown as HistoryConnection;
   const inner = {
@@ -92,6 +92,9 @@ test('one without its logs counts as not returned, unless it cannot hide a settl
   for (const t of [tx(null), tx([]), tx(truncated), tx(truncated, [])]) await incomplete(today(t), /did not return/);
   assert.deepEqual(await today(tx(truncated, [key, OTHER])), [], 'cut logs, and the venue is not in it');
   assert.deepEqual(await today(tx([], [key, ED25519])), [], 'a signature check logs nothing');
+  const unmapped = tx([]);
+  unmapped.transaction.message.compiledInstructions = [];
+  await incomplete(today(unmapped), /did not return/);
 });
 
 test('one without its logs is never stored, and one that was stored before is read again', async () => {
@@ -130,6 +133,8 @@ test('a list that ends inside today is whole only when the node keeps the whole 
   assert.deepEqual(await world({ ...day, firstTime: SINCE - 1 }).read(), []);
   assert.deepEqual(await world({ ...day, first: 0 }).read(), [], 'an archive');
   assert.deepEqual(await world({ ...day, firstTime: null, nextSeq: 1n }).read(), [], 'a book that never opened');
+  assert.deepEqual(await world({ ...day, times: [], firstTime: null }).read(), [], 'a wallet that never used the game');
+  await incomplete(world({ ...day, times: [], firstTime: null, nextSeq: 2n }).read(), /full day/);
   assert.deepEqual(await world({ ...day, firstTime: null, nextSeq: 2n, txs: { 0: tx(ours(opened(1n), returned(1n))) } }).read(), []);
   await incomplete(world({ ...day, firstTime: null, nextSeq: 3n, txs: { 0: tx(ours(opened(2n), returned(2n))) } }).read(), /full day/);
 });
@@ -179,13 +184,25 @@ test('with a hole in either game, open refuses, a close goes out, and positions 
   }
 });
 
+const turn = () => new Promise((r) => setImmediate(r));
 const ticks = (n: number, start = Date.now()) => ({ markets: ['BTC'], latest: async () => ({}), ticks: async function* () { for (let i = 0; i < n; i++) yield { market: 'BTC', price: 100, time: start + i * 1000 }; } }) as never;
 const wanted = { kind: 'open', side: 'long', stake: 1_000_000n, takeProfitX: 0, timerS: 0 } as const;
 
-test('a bot that starts with a hole still closes, opens nothing, and asks again later', async (t) => {
+test('any failure of the read is the same refusal, for a command and in full words', async () => {
+  for (const e of [new Error('-32603'), new Refusal('rpc', 'RPC_UNAVAILABLE', 'no', true)]) {
+    const { ctx, sent } = await wallet(async () => { throw e; });
+    await assert.rejects(open(ctx, { market: 'BTC', side: 'long', usd: '1' }), (x: Refusal) => x.code === 'HISTORY_INCOMPLETE' && x.retryable);
+    assert.deepEqual([sent(), ((await positions(ctx, {})) as { today: unknown }).today], [[], null]);
+  }
+});
+
+test('a bot whose history fails still closes, opens nothing, and asks again later', async (t) => {
   t.mock.method(console, 'log', () => {});
+  for (const e of [hole, new Error('403')]) await failing(e);
+});
+async function failing(error: Error) {
   let reads = 0;
-  const { ctx, sent } = await wallet(async () => { reads += 1; throw hole; });
+  const { ctx, sent } = await wallet(async () => { reads += 1; throw error; });
   const connect = ctx.connect!;
   ctx.connect = async (...a) => { const h = await connect(...a); h.knockout.positions = async () => [held] as never; return h; };
   ctx.strategies.get('knockout-momentum')!.onTick = () => [wanted, { kind: 'close', id: '1' }];
@@ -195,6 +212,64 @@ test('a bot that starts with a hole still closes, opens nothing, and asks again 
   assert.equal(sent().length, 32);
   assert.ok(sent().every((c) => c === 'close'));
   assert.equal(reads, 3, 'at the start, at the first open, and 30 s later');
+}
+
+test('a history that never answers holds no close, not even at the start', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { ctx, sent } = await wallet(() => new Promise(() => {}));
+  const connect = ctx.connect!;
+  ctx.connect = async (...a) => {
+    const h = await connect(...a);
+    let first = true;
+    h.knockout.positions = async () => { const all = first ? [held, { ...held, seq: 2n }] : [held]; first = false; return all as never; };
+    h.knockout.settlement = () => new Promise(() => {}); // nor does the result of one that ended
+    return h;
+  };
+  ctx.strategies.get('knockout-momentum')!.onTick = () => [wanted, { kind: 'close', id: '1' }];
+  ctx.prices = ticks(4);
+  const stop = new AbortController();
+  const began = Date.now();
+  await run(ctx, {}, stop.signal).finally(() => stop.abort());
+  assert.deepEqual(sent(), Array(4).fill('close'));
+  assert.ok(Date.now() - began < 1500);
+});
+
+test('the open positions of the other game count in the limits', async () => {
+  const rounds = Array.from({ length: 4 }, (_, i) => ({ seq: BigInt(i + 1), market: 'BTC', side: 'long', total: 1_000_000n, entryPrice: 100, deadline: 1, openedAt: 1 }));
+  const { ctx, sent } = await wallet(async () => []);
+  const connect = ctx.connect!;
+  ctx.connect = async (...a) => { const h = await connect(...a); h.minute.rounds = async () => rounds as never; return h; };
+  const order = { market: 'BTC', side: 'long', usd: '1' };
+  await open(ctx, order);
+  rounds.push({ ...rounds[0]!, seq: 9n });
+  await assert.rejects(open(ctx, order), /MAX_OPEN/);
+  rounds.splice(1);
+  rounds[0]!.total = 4_500_000n;
+  await assert.rejects(open(ctx, order), /daily loss stop: lost \$0\.00 today, \$4\.50 at stake/);
+  assert.deepEqual(sent(), ['open']);
+});
+
+test('a loss of today in either game counts for an open in the other', async () => {
+  for (const game of ['knockout', 'minute'] as const) {
+    const { ctx, sent } = await wallet(async () => [{ seq: 1n, pnl: -4_500_000n, payout: 0n, reason: 'x' }], game);
+    for (const minute of [true, false]) await assert.rejects(open(ctx, { market: 'BTC', side: 'long', usd: '1', minute }), /daily loss stop: lost \$4\.50 today/);
+    assert.deepEqual(sent(), []);
+  }
+});
+
+test('an open whose bot was stopped during the read is not sent', async () => {
+  const stop = new AbortController();
+  const sent: string[] = [];
+  await trade({
+    market: 'BTC', params: {}, signal: stop.signal, source: ticks(3), strategy: { onTick: () => [wanted] } as never,
+    limits: { maxStake: 1_000_000n, maxOpen: 9, dailyLoss: 5_000_000n, minBalance: 0n },
+    broker: {
+      onTick: async () => {}, positions: () => [], beforeAct: async () => {}, today: async () => { stop.abort(); return 0n; },
+      book: (todayPnl) => ({ open: 0, atStake: 0n, free: 10_000_000n, held: 0n, todayPnl, sol: 1 }),
+      execute: async (intents) => { sent.push(...intents.map((i) => i.kind)); return { open: 0, closes: new Map() }; },
+    },
+  });
+  assert.deepEqual(sent, []);
 });
 
 test('the loop asks for the result of the day of each open, and only after the closes', async () => {
@@ -206,20 +281,20 @@ test('the loop asks for the result of the day of each open, and only after the c
     limits: { maxStake: 1_000_000n, maxOpen: 9, dailyLoss: 5_000_000n, minBalance: 0n },
     strategy: { onTick: () => [wanted, { kind: 'close', id: '1' }] } as never,
     broker: {
-      onTick: async () => {}, positions: () => [], beforeAct: async () => {},
-      today: async (now) => { order.push(`today ${dayStart(now) === midnight / 1000}`); const p = pnl; pnl = 0n; return p; },
+      onTick: async () => {}, positions: () => [], beforeAct: async () => { order.push('read'); },
+      today: async (now) => { order.push(`today ${(now - midnight) / 1000}`); const p = pnl; pnl = 0n; return p; },
       book: (todayPnl) => ({ open: 0, atStake: 0n, free: 10_000_000n, held: 0n, todayPnl, sol: 1 }),
       execute: async (intents, now) => { order.push(...intents.map((i) => i.kind)); return intents[0]!.kind === 'close' ? { open: 0, closes: new Map([['1', now + 600_000]]) } : { open: now + 600_000, closes: new Map() }; },
     },
   });
-  assert.deepEqual(order, ['close', 'today false', 'today true', 'open']);
+  assert.deepEqual(order, ['read', 'close', 'read', 'today -1', 'read', 'today 29', 'open']);
 });
 
 test('a result that midnight made old is read again', async () => {
   const days = [1, 2, 2, 2];
   const asked: number[] = [];
   const history = async (o?: { since?: number }) => { asked.push(o!.since!); return [{ pnl: o!.since === 1 ? 50n : -1n }]; };
-  assert.equal(await todayResult({ knockout: { history }, minute: { history } } as never, () => days.shift()!), -2n);
+  assert.deepEqual(await settledToday({ knockout: { history }, minute: { history } } as never, () => days.shift()!), { knockout: [{ pnl: -1n }], minute: [{ pnl: -1n }] });
   assert.deepEqual(asked, [1, 1, 2, 2]);
 });
 
@@ -227,8 +302,9 @@ test('the bot counts an ended position with no result yet as lost, and never use
   t.mock.method(console, 'log', () => {});
   let release = (_: unknown[]) => {};
   let slow = false;
-  const { ctx } = await wallet(async () => (slow ? new Promise((r) => { release = r; }) : []));
-  const h = await (await import('../src/commands.ts')).handles(ctx, { key: 'signer' }, true);
+  let chain: unknown[] = [];
+  const { ctx } = await wallet(async () => (slow ? new Promise((r) => { release = r; }) : chain));
+  const h = await handles(ctx, { key: 'signer' }, true);
   let now = [held];
   h.knockout.positions = async () => now as never;
   let found: unknown = null;
@@ -237,17 +313,41 @@ test('the bot counts an ended position with no result yet as lost, and never use
   await live.refresh();
   assert.equal(await live.today(), 0n);
   now = [];
-  for (let i = 0; i < 12; i++) await live.refresh();
+  for (let i = 0; i < 12; i++) { await live.refresh(); await turn(); }
   assert.equal(await live.today(), -1_000_000n, 'never found: lost for the rest of the day');
   now = [{ ...held, seq: 2n }];
   await live.refresh();
   now = [];
   found = { pnl: 5n, payout: 1n, reason: 'x' };
   await live.refresh();
+  await turn();
   assert.equal(await live.today(), -1_000_000n, 'found: the chain has it');
+  chain = [{ seq: 1n, pnl: 4_000_000n, payout: 5_000_000n, reason: 'x' }];
+  assert.equal(await live.today(), 4_000_000n, 'in the history after all: not counted as lost too');
   slow = true;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const first = live.today();
   await assert.rejects(live.today(), (e: Refusal) => e.code === 'HISTORY_INCOMPLETE');
+  t.mock.timers.tick(2_999);
   release([]);
-  assert.equal(await first, -1_000_000n);
+  assert.equal(await first, 0n);
+  const second = assert.rejects(live.today(), (e: Refusal) => e.code === 'HISTORY_INCOMPLETE' && e.waitMs === 5_000);
+  t.mock.timers.tick(3_000);
+  await second;
+});
+
+test('a position that was never found counts as lost on the day it ended, not on the next', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1, 23, 59) });
+  const { ctx } = await wallet(async () => []);
+  const h = await handles(ctx, { key: 'signer' }, true);
+  let now = [held];
+  h.knockout.positions = async () => now as never;
+  const live = new Live(h, 'BTC');
+  await live.refresh();
+  now = [];
+  await live.refresh();
+  assert.equal(await live.today(), -1_000_000n);
+  t.mock.timers.setTime(Date.UTC(2026, 0, 2, 0, 1));
+  assert.equal(await live.today(), 0n);
 });

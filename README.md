@@ -126,6 +126,7 @@ and holds no model key.
   was cancelled, that is past that time, or whose client closed the connection (`TOO_LATE`: that open was not sent). An
   argument with a wrong type or an unknown name is refused (`BAD_ARGUMENT`). A request that your RPC endpoint does not
   answer in 10 s counts as failed, and is tried again.
+- **The limits count both games.** An open Minute round counts for a Knockout open, and the other way round.
 - **The daily loss stop needs the whole day.** Before each live open, Wheelman reads today's results (UTC, both games) from
   the chain. If your RPC endpoint is behind, does not return a transaction of today, or keeps less than a day, the open is
   refused (`HISTORY_INCOMPLETE`) and `positions` shows `today` as null: not known, not zero. Closes do not need the history.

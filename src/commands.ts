@@ -8,6 +8,7 @@ import { balances, collect, DEFAULT_FUEL_SOL, fileStore, sessionEnd, sessionStar
 import { ata, createKnockoutClient, type KnockoutClient, type Side } from './client.ts';
 import { MARKETS, parseConfig, type Config, type Needs } from './config.ts';
 import { Refusal } from './errors.ts';
+import { isIncomplete } from './history.ts';
 import { log, setJournal } from './journal.ts';
 import { createMinuteClient, type MinuteClient } from './minute.ts';
 import { maySend, openNotes, tooLate, type SendFacts, type Turn } from './opens.ts';
@@ -205,7 +206,7 @@ export async function positions(ctx: Ctx, a: Args) {
 }
 
 const hole = (e: unknown): null => {
-  if (e instanceof Refusal && e.code === 'HISTORY_INCOMPLETE') return null;
+  if (isIncomplete(e)) return null;
   throw e;
 };
 
@@ -343,10 +344,10 @@ export async function run(ctx: Ctx, a: Args, signal: AbortSignal) {
   }
   const broker = new Live(h, cfg.market);
   await broker.refresh();
-  // A hole now does not stop the bot: it must still close. The loop reads today's result before each open.
-  const today = await todayResult(h).catch(hole);
-  const b = broker.book(today ?? 0n);
-  log('state', { open: b.open, usdc: usdc(b.free), sol: b.sol, today: today === null ? null : usdc(today) });
+  const b = broker.book(0n);
+  log('state', { open: b.open, usdc: usdc(b.free), sol: b.sol });
+  // Beside the loop, which must be able to close at once. The loop reads it again before each open.
+  void broker.today().then((today) => log('today', { result: usdc(today) }), (e: Error) => log('today', { result: null, why: e.message }));
   await watch(cfg, watched(h), () => broker.wake(), signal);
   await trade({ ...loop, broker });
   return { stopped: true };

@@ -3,11 +3,12 @@
 import { usd as money, guard, type Book, type Limits } from './risk.ts';
 import { balances, collect } from './account.ts';
 import { Refusal } from './errors.ts';
+import { incomplete, isIncomplete } from './history.ts';
 import { log } from './journal.ts';
 import { History, type PriceSource, type Tick } from './prices.ts';
 import type { Handles } from './commands.ts';
-import type { Context, Intent, Params, Position, Strategy } from './strategies/index.ts';
-import type { Order } from './client.ts';
+import type { Context, Game, Intent, Params, Position, Strategy } from './strategies/index.ts';
+import type { Order, Settlement } from './client.ts';
 
 /** What the loop trades through: the venue (live) or a paper account. */
 export interface Broker {
@@ -16,7 +17,7 @@ export interface Broker {
   /** This wallet's positions on the bot's market. */
   positions(): Position[];
   book(todayPnl: bigint): Book;
-  /** The realized result since 00:00 UTC of the day of `now` (ms). An `rpc` refusal when it cannot be read in full. */
+  /** The realized result since 00:00 UTC of the day of `now` (ms). `HISTORY_INCOMPLETE` when it cannot be read in full. */
   today(now: number): Promise<bigint>;
   /** Called right before money moves: a live broker reads the chain again. */
   beforeAct(): Promise<void>;
@@ -36,10 +37,13 @@ export interface Hold {
 const MAX_TRIES = 10;
 /** A close is tried again at least this often: holding one back can only cost its owner. */
 const CLOSE_HOLD_MS = 30_000;
-/** An open that the loss stop refused, or that could not be checked against it, is not asked about again for this long. */
+/** After the loss stop refused every open of a tick, opens wait this long. */
 const OPEN_HOLD_MS = 30_000;
-/** The loop waits this long for today's result. The read goes on after that, and its transactions are kept for the next one. */
-const TODAY_MS = 10_000;
+/**
+ * The loop waits this long for today's result: longer, and the price that asked for the open is old and a close would wait.
+ * The read goes on after that, and what it fetched is kept for the next one.
+ */
+const TODAY_MS = 3_000;
 
 /** The slow read that backs up the stream: the bot reads its accounts at least this often. */
 const POLL_MS = 30_000;
@@ -99,11 +103,12 @@ export async function trade(o: {
     try {
       todayPnl = await o.broker.today(tick.time);
     } catch (e) {
-      if (!(e instanceof Refusal && e.category === 'rpc')) throw e;
+      if (!isIncomplete(e)) throw e;
       say('open', e.message);
-      hold.open = Math.max(hold.open, tick.time + OPEN_HOLD_MS);
+      hold.open = Math.max(hold.open, tick.time + e.waitMs);
       continue;
     }
+    if (o.signal.aborted) return; // stopped during the read
     const allowed = check(opens, todayPnl);
     if (allowed.length > 0) await execute(allowed);
     else hold.open = Math.max(hold.open, tick.time + OPEN_HOLD_MS);
@@ -120,8 +125,10 @@ export class Live implements Broker {
   private dirty = true;
   private lastRead = 0;
   private lastCollect = 0;
-  private reading: Promise<bigint> | null = null;
+  private reading: Promise<unknown> | null = null;
   private held: Held[] = [];
+  private otherGame: Held[] = []; // it counts in the limits; the strategy does not see it
+  private resolving = false;
   private known = new Map<string, bigint>(); // open id -> stake, to see a position end
   private ended = new Map<string, { stake: bigint; tries: number; day: number }>(); // ended, its result not found yet
   private wallet = { usdc: 0n, owed: 0n, custody: 0n, payerSol: 0 };
@@ -141,17 +148,18 @@ export class Live implements Broker {
 
   /** From the chain. A position that this bot saw end today, with no result found yet, counts as a full loss. */
   async today(): Promise<bigint> {
-    const late = new Refusal('rpc', 'HISTORY_INCOMPLETE', "today's result is still being read, so the daily loss stop cannot be checked", true, 5_000);
+    const late = incomplete('it is still being read', 5_000);
     if (this.reading !== null) throw late; // it started before now, so its answer may be too old to use
-    const read = todayResult(this.h);
+    const read = settledToday(this.h);
     this.reading = read;
     const done = () => { this.reading = null; };
     read.then(done, done);
     let timer: NodeJS.Timeout | undefined;
-    const result = await Promise.race([read, new Promise<never>((_, no) => { timer = setTimeout(() => no(late), TODAY_MS); })])
+    const settled = await Promise.race([read, new Promise<never>((_, no) => { timer = setTimeout(() => no(late), TODAY_MS); })])
       .finally(() => clearTimeout(timer));
+    for (const s of settled[this.h.game]) this.found(s.seq.toString(), s);
     const day = utcDay(Date.now());
-    return [...this.ended.values()].filter((e) => e.day === day).reduce((s, e) => s - e.stake, result);
+    return [...this.ended.values()].filter((e) => e.day === day).reduce((s, e) => s - e.stake, sum(settled));
   }
 
   positions(): Position[] {
@@ -160,7 +168,7 @@ export class Live implements Broker {
 
   book(todayPnl: bigint): Book {
     return {
-      open: this.held.length, atStake: this.held.reduce((s, p) => s + p.stake, 0n),
+      open: this.held.length + this.otherGame.length, atStake: [...this.held, ...this.otherGame].reduce((s, p) => s + p.stake, 0n),
       free: this.wallet.usdc, held: this.wallet.owed + this.wallet.custody, todayPnl, sol: this.wallet.payerSol,
     };
   }
@@ -188,27 +196,18 @@ export class Live implements Broker {
 
   /** Read the chain, and account for every position that ended since the last read. */
   async refresh(): Promise<void> {
-    const [held, b] = await Promise.all([heldBy(this.h), balances(this.h.rpc, this.h.owner, this.h.sender.payer)]);
+    const [held, otherGame, b] = await Promise.all([
+      heldBy(this.h), heldBy({ ...this.h, game: this.h.game === 'minute' ? 'knockout' : 'minute' }), balances(this.h.rpc, this.h.owner, this.h.sender.payer),
+    ]);
     this.held = held;
+    this.otherGame = otherGame;
     this.wallet = b;
     this.lastRead = Date.now();
     this.dirty = false;
     const now = new Set(held.map((p) => p.id));
     for (const [id, stake] of this.known) if (!now.has(id)) this.ended.set(id, { stake, tries: 0, day: utcDay(Date.now()) });
     this.known = new Map(held.map((p) => [p.id, p.stake]));
-    for (const [id, e] of this.ended) {
-      if (e.tries >= MAX_TRIES) {
-        if (e.day !== utcDay(Date.now())) this.ended.delete(id);
-        continue;
-      }
-      const s = this.h.game === 'minute' ? await this.h.minute.settlement(BigInt(id), e.stake) : await this.h.knockout.settlement(BigInt(id));
-      if (s !== null) {
-        log('closed', { id, reason: s.reason, payout: money(s.payout), pnl: money(s.pnl) });
-        this.ended.delete(id);
-      } else if (++e.tries === MAX_TRIES) {
-        log('closed', { id, reason: 'not found on chain; counted as a loss', pnl: money(-e.stake) });
-      }
-    }
+    void this.resolve(); // beside the loop: a close never waits for the result of another position
     if (this.h.sender.canSend && b.owed + b.custody > 0n && Date.now() - this.lastCollect > 300_000) {
       this.lastCollect = Date.now();
       try {
@@ -220,6 +219,33 @@ export class Live implements Broker {
         if (!(e instanceof Refusal)) throw e;
         log('refused', { category: e.category, code: e.code, message: e.message });
       }
+    }
+  }
+
+  private found(id: string, s: Settlement): void {
+    if (this.ended.delete(id)) log('closed', { id, reason: s.reason, payout: money(s.payout), pnl: money(s.pnl) });
+  }
+
+  /** Look for the result of each position that ended. One read at a time; one that fails is made again after the next refresh. */
+  private async resolve(): Promise<void> {
+    if (this.resolving) return;
+    this.resolving = true;
+    try {
+      for (const [id, e] of this.ended) {
+        if (e.tries >= MAX_TRIES) {
+          if (e.day !== utcDay(Date.now())) this.ended.delete(id);
+          continue;
+        }
+        const s = this.h.game === 'minute' ? await this.h.minute.settlement(BigInt(id), e.stake) : await this.h.knockout.settlement(BigInt(id));
+        if (s !== null) this.found(id, s);
+        else if (++e.tries === MAX_TRIES && this.ended.has(id)) {
+          log('closed', { id, reason: 'not found on chain; counted as a loss', pnl: money(-e.stake) });
+        }
+      }
+    } catch {
+      // still in `ended`, so it counts as a loss until it is found
+    } finally {
+      this.resolving = false;
     }
   }
 }
@@ -237,14 +263,23 @@ export async function heldBy(h: Handles): Promise<Held[]> {
   }));
 }
 
-/** The wallet's realized result today (UTC) in both games, from the chain, in full or a refusal. */
-export async function todayResult(h: Pick<Handles, 'knockout' | 'minute'>, clock = () => dayStart()): Promise<bigint> {
-  for (;;) {
-    const since = clock();
-    const both = [...(await h.knockout.history({ since })), ...(await h.minute.history({ since }))];
-    if (clock() === since) return both.reduce((s, x) => s + x.pnl, 0n); // else midnight passed, and this is yesterday's result
+type SettledToday = Record<Game, Settlement[]>;
+const sum = (t: SettledToday) => [...t.knockout, ...t.minute].reduce((s, x) => s + x.pnl, 0n);
+
+/** What settled today (UTC) in both games, from the chain, in full or `HISTORY_INCOMPLETE`: any other failure means the same. */
+export async function settledToday(h: Pick<Handles, 'knockout' | 'minute'>, clock = () => dayStart()): Promise<SettledToday> {
+  try {
+    for (;;) {
+      const since = clock();
+      const [knockout, minute] = await Promise.all([h.knockout.history({ since }), h.minute.history({ since })]);
+      if (clock() === since) return { knockout, minute }; // else midnight passed, and this is yesterday's result
+    }
+  } catch (e) {
+    throw isIncomplete(e) ? e : incomplete('the endpoint did not answer a read');
   }
 }
+/** The wallet's realized result today. */
+export const todayResult = async (h: Pick<Handles, 'knockout' | 'minute'>) => sum(await settledToday(h));
 
 /** Intents that share a group (the two sides of a straddle) go in one transaction. */
 function batches(intents: Intent[]): Intent[][] {

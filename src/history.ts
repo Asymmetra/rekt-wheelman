@@ -22,11 +22,13 @@ const SILENT = new Set([
   'Ed25519SigVerify111111111111111111111111111', 'KeccakSecp256k11111111111111111111111111111', 'Secp256r1SigVerify1111111111111111111111111',
 ]);
 
-const incomplete = (why: string) =>
-  new Refusal('rpc', 'HISTORY_INCOMPLETE', `today's result cannot be read in full (${why}), so the daily loss stop cannot be checked`, true, 5_000);
+export const incomplete = (why: string, waitMs?: number) =>
+  new Refusal('rpc', 'HISTORY_INCOMPLETE', `today's result cannot be read in full (${why}), so the daily loss stop cannot be checked`, true, waitMs);
+export const isIncomplete = (e: unknown): e is Refusal => e instanceof Refusal && e.code === 'HISTORY_INCOMPLETE';
 
 const cut = (logs: readonly string[]) => logs.some((l) => l.startsWith('Log truncated'));
-const silent = (programs: readonly (string | null | undefined)[]) => programs.every((p) => p != null && SILENT.has(p));
+const silent = (programs: readonly (string | null | undefined)[]) =>
+  programs.length > 0 && programs.every((p) => p != null && SILENT.has(p)); // with no instruction at all, the message was not readable
 
 /** True when a settlement could be in this transaction and not in its logs: the endpoint kept none, or cut them. */
 function hollow(tx: Tx): boolean {
@@ -116,7 +118,9 @@ export async function settledSince(o: {
     if (lost !== null) throw incomplete(`position ${lost} ended and the endpoint does not show how`);
   }
   // Nothing older than today is listed: either there is nothing older, or the node has dropped it, and part of today with it.
-  if (!whole && (view === null || explained(1n) !== null)) await keepsSince(conn, since);
+  // A wallet with no book and no transactions never used this game, and needs no proof.
+  const unused = view === null && rows.length === 0;
+  if (!whole && !unused && (view === null || explained(1n) !== null)) await keepsSince(conn, since);
   return h.trades.filter((t) => t.settledAt === null || t.settledAt >= since);
 }
 
