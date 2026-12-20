@@ -148,7 +148,7 @@ test('a refused open holds later opens and no close; a held close holds no other
     market: 'BTC', strategy: strategy as never, params: {}, source: source as never, signal: new AbortController().signal,
     limits: { maxStake: 1_000_000n, maxOpen: 5, dailyLoss: 10_000_000n, minBalance: 0n },
     broker: {
-      onTick: async () => 0n, positions: () => [], beforeAct: async () => {},
+      onTick: async () => {}, today: async () => 0n, positions: () => [], beforeAct: async () => {},
       book: () => ({ open: 0, atStake: 0n, free: 10_000_000n, held: 0n, todayPnl: 0n, sol: 1 }),
       execute: async (intents, now) => { for (const i of intents) sent.push([i.kind === 'close' ? `close ${i.id}` : i.kind, now - 1_000_000]); return { open: now + 600_000, closes: new Map(intents.some((i) => i.kind === 'open') ? [['2', now + 3000]] : []) }; },
     },

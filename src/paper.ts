@@ -16,7 +16,7 @@ import { PLAIN_VENUE, Refusal } from './errors.ts';
 import { log } from './journal.ts';
 import type { Tick } from './prices.ts';
 import { usd, type Book } from './risk.ts';
-import type { Broker, Hold } from './runner.ts';
+import { dayStart, type Broker, type Hold } from './runner.ts';
 import type { Game, Intent, Position, Side } from './strategies/index.ts';
 
 type Governed = ReturnType<typeof governedFrom>;
@@ -221,13 +221,12 @@ export class Paper implements Broker {
   }
 
   // The Broker interface, so the loop runs on paper unchanged.
-  async onTick(t: Tick): Promise<bigint> {
-    let pnl = 0n;
-    for (const c of this.mark(t)) {
-      pnl += c.pnl;
-      log('paper-close', { ...c, stake: usd(c.stake), payout: usd(c.payout), pnl: usd(c.pnl) });
-    }
-    return pnl;
+  async onTick(t: Tick): Promise<void> {
+    for (const c of this.mark(t)) log('paper-close', { ...c, stake: usd(c.stake), payout: usd(c.payout), pnl: usd(c.pnl) });
+  }
+
+  async today(now: number): Promise<bigint> {
+    return this.realizedSince(dayStart(now) * 1000);
   }
 
   async beforeAct(): Promise<void> {}

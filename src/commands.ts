@@ -15,7 +15,7 @@ import { Paper, readVenue, termsFor, type Venue } from './paper.ts';
 import { priceSource, type PriceSource } from './prices.ts';
 import { guard, type Book } from './risk.ts';
 import { checkCluster, makeRpc, transact, watch, type Rpc, type Sender } from './rpc.ts';
-import { Live, dayStart, heldBy, realizedToday, sendBatch, trade } from './runner.ts';
+import { Live, dayStart, heldBy, sendBatch, todayResult, trade } from './runner.ts';
 import { registry, type Game, type Intent, type Strategy } from './strategies/index.ts';
 
 export type Env = Record<string, string | undefined>;
@@ -209,8 +209,6 @@ const hole = (e: unknown): null => {
   throw e;
 };
 
-const todayResult = async (h: Handles) => (await realizedToday({ ...h, game: 'knockout' })) + (await realizedToday({ ...h, game: 'minute' }));
-
 // ---- trading commands: paper, dry run, or live; every one through the risk guard ----
 
 export async function open(ctx: Ctx, a: Args) {
@@ -336,7 +334,7 @@ export async function run(ctx: Ctx, a: Args, signal: AbortSignal) {
   if (a.paper === true) {
     // A replay runs on a fresh paper account; a live price runs on the one the paper commands use.
     const { paper, save } = await paperAccount(h, cfg.market, cfg.priceSource === 'replay');
-    await trade({ ...loop, broker: paper, todayPnl: paper.realizedSince(dayStart() * 1000) });
+    await trade({ ...loop, broker: paper });
     save();
     const s = paper.summary();
     const summary = { ...s, result: usdc(s.result), usdc: usdc(s.usdc) };
@@ -345,11 +343,12 @@ export async function run(ctx: Ctx, a: Args, signal: AbortSignal) {
   }
   const broker = new Live(h, cfg.market);
   await broker.refresh();
-  const today = await realizedToday(h);
-  const b = broker.book(today);
-  log('state', { open: b.open, usdc: usdc(b.free), sol: b.sol, today: usdc(today) });
+  // A hole now does not stop the bot: it must still close. The loop reads today's result before each open.
+  const today = await todayResult(h).catch(hole);
+  const b = broker.book(today ?? 0n);
+  log('state', { open: b.open, usdc: usdc(b.free), sol: b.sol, today: today === null ? null : usdc(today) });
   await watch(cfg, watched(h), () => broker.wake(), signal);
-  await trade({ ...loop, broker, todayPnl: today });
+  await trade({ ...loop, broker });
   return { stopped: true };
 }
 

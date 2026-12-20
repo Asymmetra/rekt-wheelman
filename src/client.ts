@@ -7,9 +7,9 @@
 // A refusal is thrown as a Refusal with `retryable`. Money is bigint USDC base units.
 import { PublicKey, type Keypair, type TransactionInstruction } from '@solana/web3.js';
 import {
-  MICRO_PER_BP, assetId, barrierMicroBps, closableFromSlotOf, commitOpen, computeUnitLimit, configPda, connectionReader, decodeConfig, decodeFeeTermsTable,
+  MICRO_PER_BP, assetId, barrierMicroBps, closableFromSlotOf, commitOpen, computeUnitLimit, configPda, decodeConfig, decodeFeeTermsTable,
   decodeMarket, decodeTraderAccount, decodeVault, delegatePda, exitFeeBpsFor, feeTermsTablePda,
-  findBySeq, heldPositions, inEventWindow, ix, levels, marketPda, memoReader, newRules, openFeeTerms, openTenorS, ourInstruction,
+  findBySeq, heldPositions, inEventWindow, ix, levels, marketPda, newRules, openFeeTerms, openTenorS, ourInstruction,
   parseUsdc, phase, priceAccountsFor, readTradeHistory, receiptOf, referralLinkPda, requestCloseFor, sideRoom, sizeForTotal, toBase58, toHex, traderPda, vaultPda,
   venueEventsNamed, withReferralLink,
   type BuiltInstruction, type ClosedTrade, type MemoReaderOptions, type ConfigView, type MarketView, type Phase, type TraderAccountView, type VaultView,
@@ -17,7 +17,7 @@ import {
 import { MARKETS } from './config.ts';
 import { Refusal } from './errors.ts';
 import { payoutAt, scaled, termsFor } from './paper.ts';
-import { settledSince } from './history.ts';
+import { historyReader, settledSince } from './history.ts';
 import type { SendFacts } from './opens.ts';
 import { CLOCK, transact, type Bundle, type Rpc, type Sender } from './rpc.ts';
 
@@ -153,7 +153,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
   const session = o.signer !== null && !o.signer.publicKey.equals(owner);
   const authority = o.signer?.publicKey ?? owner;
   const sender: Sender = { rpc: o.rpc, payer: authority, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, canSend: o.canSend, notes: o.notes, turn: o.turn };
-  const reader = memoReader(connectionReader(o.rpc.conn), o.store === undefined ? {} : { store: o.store });
+  const reader = historyReader(o.rpc.conn, o.store);
   let vaultToken: Promise<{ address: PublicKey; mint: PublicKey }> | null = null;
 
   /** The vault's token account and the USDC mint: fixed, read once. */
@@ -316,7 +316,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
     const config = decodeConfig(new Uint8Array((await o.rpc.conn.getAccountInfo(configPda().address, 'confirmed'))!.data));
     const trades = opts.since === undefined
       ? (await readTradeHistory(reader, owner, config, { limit: opts.limit ?? 100 })).trades
-      : await settledSince(o.rpc.conn, reader, book, owner, config, opts.since);
+      : await settledSince({ conn: o.rpc.conn, reader, book, owner, config, since: opts.since });
     return trades.map(settlementOf);
   }
 

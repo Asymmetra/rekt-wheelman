@@ -2,8 +2,8 @@
 // A round runs on Minute's own clock and has no early exit; the venue's keepers settle it.
 import { PublicKey, type AddressLookupTableAccount } from '@solana/web3.js';
 import {
-  CLOCK_SYSVAR_HEX, PROGRAM_ID, assetId, buildMinuteInstruction, collateralForTotal, configPda, connectionReader, decodeConfig, decodeFeeTermsTable, decodeMarket, decodeTraderAccount,
-  decodeVault, delegatePda, feeTermsTablePda, findBySeq, govTablePda, marketPda, memoReader, parseUsdc, priceAccountsFor,
+  CLOCK_SYSVAR_HEX, PROGRAM_ID, assetId, buildMinuteInstruction, collateralForTotal, configPda, decodeConfig, decodeFeeTermsTable, decodeMarket, decodeTraderAccount,
+  decodeVault, delegatePda, feeTermsTablePda, findBySeq, govTablePda, marketPda, parseUsdc, priceAccountsFor,
   readTradeHistory, toBase58, toHex, vaultPda, type BuiltInstruction, type ClosedTrade, type ConfigView, type MarketView,
 } from '@rekt-trading/1000x';
 import {
@@ -13,7 +13,7 @@ import {
 import { ata, bundleOf, linked, marketSymbol, referrerToLink, type KnockoutClientOptions, type Settlement, type Side } from './client.ts';
 import { Refusal } from './errors.ts';
 import { payoutAt, scaled, termsFor } from './paper.ts';
-import { settledSince } from './history.ts';
+import { historyReader, settledSince } from './history.ts';
 import { CLOCK, transact, type Bundle, type Sender } from './rpc.ts';
 
 export interface RoundOrder {
@@ -67,7 +67,7 @@ export function createMinuteClient(o: KnockoutClientOptions) {
   const session = o.signer !== null && !o.signer.publicKey.equals(owner);
   const signer = o.signer?.publicKey ?? owner;
   const sender: Sender = { rpc: o.rpc, payer: signer, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, canSend: o.canSend, notes: o.notes, turn: o.turn };
-  const reader = memoReader(connectionReader(o.rpc.conn), o.store === undefined ? {} : { store: o.store });
+  const reader = historyReader(o.rpc.conn, o.store);
   let lookupTables: AddressLookupTableAccount[] | null = null;
 
   async function read(symbol: string) {
@@ -159,7 +159,7 @@ export function createMinuteClient(o: KnockoutClientOptions) {
     const config = decodeConfig(new Uint8Array(c!.data));
     const trades = opts.since === undefined
       ? (await readTradeHistory(reader, player.address, config, { limit: opts.limit ?? 100 })).trades
-      : await settledSince(o.rpc.conn, reader, book, player.address, config, opts.since);
+      : await settledSince({ conn: o.rpc.conn, reader, book, owner: player.address, config, since: opts.since });
     const minute = decodeMinuteConfig(new Uint8Array(mc!.data));
     return trades.map((t) => settlementOf(t, minute, null));
   }

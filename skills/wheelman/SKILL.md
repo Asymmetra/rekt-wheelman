@@ -20,7 +20,7 @@ Send the same command again only when `retryable` is `true`: then a resend canno
 position. On `false`, read `message`, change something, or ask the user. Categories: `config` (fix the
 arguments or the settings), `risk` (a limit the user set), `venue` (the program refused; `code` is its
 error name, read against the program that failed, since the programs reuse numbers; a code of another program is
-`PROGRAM_ERROR_<n>`, its program id in `message`), `rpc`, `send` (`UNCONFIRMED` and `EARLIER_OPEN_LANDED`: run `positions` before anything else; `TOO_LATE`: that open was not sent; `PENDING_UNREADABLE`: stop and ask the owner), `session`, `paper`.
+`PROGRAM_ERROR_<n>`, its program id in `message`), `rpc` (`HISTORY_INCOMPLETE`: today's result cannot be read in full, so nothing was opened; ask again after a few seconds, and never read `today: null` in `positions` as zero), `send` (`UNCONFIRMED` and `EARLIER_OPEN_LANDED`: run `positions` before anything else; `TOO_LATE`: that open was not sent; `PENDING_UNREADABLE`: stop and ask the owner), `session`, `paper`.
 
 ## Rules
 

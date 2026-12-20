@@ -11,11 +11,13 @@ import type { Order } from './client.ts';
 
 /** What the loop trades through: the venue (live) or a paper account. */
 export interface Broker {
-  /** Called on every tick. Returns the realized result of what ended since the last call. */
-  onTick(tick: Tick): Promise<bigint>;
+  /** Called on every tick. */
+  onTick(tick: Tick): Promise<void>;
   /** This wallet's positions on the bot's market. */
   positions(): Position[];
   book(todayPnl: bigint): Book;
+  /** The realized result since 00:00 UTC of the day of `now` (ms). An `rpc` refusal when it cannot be read in full. */
+  today(now: number): Promise<bigint>;
   /** Called right before money moves: a live broker reads the chain again. */
   beforeAct(): Promise<void>;
   /** Carry out the allowed intents. Returns until when each kind waits. */
@@ -30,8 +32,14 @@ export interface Hold {
   open: number;
   closes: Map<string, number>;
 }
+/** Reads before an ended position with no result is taken as lost. */
+const MAX_TRIES = 10;
 /** A close is tried again at least this often: holding one back can only cost its owner. */
 const CLOSE_HOLD_MS = 30_000;
+/** An open that the loss stop refused, or that could not be checked against it, is not asked about again for this long. */
+const OPEN_HOLD_MS = 30_000;
+/** The loop waits this long for today's result. The read goes on after that, and its transactions are kept for the next one. */
+const TODAY_MS = 10_000;
 
 /** The slow read that backs up the stream: the bot reads its accounts at least this often. */
 const POLL_MS = 30_000;
@@ -39,25 +47,17 @@ const utcDay = (ms: number) => Math.floor(ms / 86_400_000);
 export const dayStart = (ms = Date.now()) => utcDay(ms) * 86_400;
 
 export async function trade(o: {
-  market: string; strategy: Strategy; params: Params; limits: Limits; source: PriceSource; broker: Broker; signal: AbortSignal; todayPnl?: bigint;
+  market: string; strategy: Strategy; params: Params; limits: Limits; source: PriceSource; broker: Broker; signal: AbortSignal;
 }): Promise<void> {
   const history = new History(2 * 3600 * 1000);
   const memory: Record<string, unknown> = {};
   const lastRefusal = new Map<string, number>();
-  let todayPnl = o.todayPnl ?? 0n;
   let lastEval = 0;
   const hold: Hold = { open: 0, closes: new Map() };
-  let day: number | null = null;
   for await (const tick of o.source.ticks([o.market], o.signal)) {
     if (tick.market !== o.market) continue;
     history.add(tick);
-    day ??= utcDay(tick.time);
-    if (utcDay(tick.time) !== day) {
-      day = utcDay(tick.time);
-      todayPnl = 0n;
-      log('new-day', {});
-    }
-    todayPnl += await o.broker.onTick(tick);
+    await o.broker.onTick(tick);
     if (tick.time - lastEval < 1000) continue;
     lastEval = tick.time;
 
@@ -69,18 +69,44 @@ export async function trade(o: {
     const intents = o.strategy.onTick(ctx).filter((i) => tick.time >= (i.kind === 'close' ? (hold.closes.get(i.id) ?? 0) : hold.open));
     if (intents.length === 0) continue;
 
-    await o.broker.beforeAct();
-    const verdict = guard(intents, o.broker.book(todayPnl), o.limits);
-    for (const r of verdict.refused) {
-      if (tick.time - (lastRefusal.get(r.why) ?? -Infinity) < 60_000) continue;
-      lastRefusal.set(r.why, tick.time);
-      log('risk-refused', { intent: r.intent.kind, why: r.why });
-    }
-    if (verdict.allowed.length > 0) {
-      const h = await o.broker.execute(verdict.allowed, tick.time);
+    const execute = async (allowed: Intent[]) => {
+      const h = await o.broker.execute(allowed, tick.time);
       hold.open = Math.max(hold.open, h.open);
       for (const [id, until] of h.closes) hold.closes.set(id, until);
+    };
+    const say = (kind: string, why: string) => {
+      if (tick.time - (lastRefusal.get(why) ?? -Infinity) < 60_000) return;
+      lastRefusal.set(why, tick.time);
+      log('risk-refused', { intent: kind, why });
+    };
+    const check = (opens: Intent[], todayPnl: bigint): Intent[] => {
+      const verdict = guard(opens, o.broker.book(todayPnl), o.limits);
+      for (const r of verdict.refused) say(r.intent.kind, r.why);
+      return verdict.allowed;
+    };
+
+    // Closes go first: no limit and no read that only an open needs can hold one back.
+    await o.broker.beforeAct();
+    const closes = intents.filter((i) => i.kind === 'close');
+    if (closes.length > 0) {
+      await execute(closes);
+      await o.broker.beforeAct();
     }
+    // Then the opens: first against the limits that need no history, then against today's result, read now.
+    const opens = check(intents.filter((i) => i.kind !== 'close'), 0n);
+    if (opens.length === 0) continue;
+    let todayPnl: bigint;
+    try {
+      todayPnl = await o.broker.today(tick.time);
+    } catch (e) {
+      if (!(e instanceof Refusal && e.category === 'rpc')) throw e;
+      say('open', e.message);
+      hold.open = Math.max(hold.open, tick.time + OPEN_HOLD_MS);
+      continue;
+    }
+    const allowed = check(opens, todayPnl);
+    if (allowed.length > 0) await execute(allowed);
+    else hold.open = Math.max(hold.open, tick.time + OPEN_HOLD_MS);
   }
 }
 
@@ -94,10 +120,10 @@ export class Live implements Broker {
   private dirty = true;
   private lastRead = 0;
   private lastCollect = 0;
-  private realized = 0n;
+  private reading: Promise<bigint> | null = null;
   private held: Held[] = [];
   private known = new Map<string, bigint>(); // open id -> stake, to see a position end
-  private ended = new Map<string, { stake: bigint; tries: number }>();
+  private ended = new Map<string, { stake: bigint; tries: number; day: number }>(); // ended, its result not found yet
   private wallet = { usdc: 0n, owed: 0n, custody: 0n, payerSol: 0 };
 
   constructor(h: Handles, market: string) {
@@ -109,11 +135,23 @@ export class Live implements Broker {
     this.dirty = true;
   }
 
-  async onTick(): Promise<bigint> {
+  async onTick(): Promise<void> {
     if (this.dirty || Date.now() - this.lastRead > POLL_MS) await this.refresh();
-    const r = this.realized;
-    this.realized = 0n;
-    return r;
+  }
+
+  /** From the chain. A position that this bot saw end today, with no result found yet, counts as a full loss. */
+  async today(): Promise<bigint> {
+    const late = new Refusal('rpc', 'HISTORY_INCOMPLETE', "today's result is still being read, so the daily loss stop cannot be checked", true, 5_000);
+    if (this.reading !== null) throw late; // it started before now, so its answer may be too old to use
+    const read = todayResult(this.h);
+    this.reading = read;
+    const done = () => { this.reading = null; };
+    read.then(done, done);
+    let timer: NodeJS.Timeout | undefined;
+    const result = await Promise.race([read, new Promise<never>((_, no) => { timer = setTimeout(() => no(late), TODAY_MS); })])
+      .finally(() => clearTimeout(timer));
+    const day = utcDay(Date.now());
+    return [...this.ended.values()].filter((e) => e.day === day).reduce((s, e) => s - e.stake, result);
   }
 
   positions(): Position[] {
@@ -156,19 +194,19 @@ export class Live implements Broker {
     this.lastRead = Date.now();
     this.dirty = false;
     const now = new Set(held.map((p) => p.id));
-    for (const [id, stake] of this.known) if (!now.has(id)) this.ended.set(id, { stake, tries: 0 });
+    for (const [id, stake] of this.known) if (!now.has(id)) this.ended.set(id, { stake, tries: 0, day: utcDay(Date.now()) });
     this.known = new Map(held.map((p) => [p.id, p.stake]));
     for (const [id, e] of this.ended) {
+      if (e.tries >= MAX_TRIES) {
+        if (e.day !== utcDay(Date.now())) this.ended.delete(id);
+        continue;
+      }
       const s = this.h.game === 'minute' ? await this.h.minute.settlement(BigInt(id), e.stake) : await this.h.knockout.settlement(BigInt(id));
       if (s !== null) {
-        this.realized += s.pnl;
         log('closed', { id, reason: s.reason, payout: money(s.payout), pnl: money(s.pnl) });
         this.ended.delete(id);
-      } else if (++e.tries >= 10) {
-        // Not found after ten reads: count the whole stake as lost, so the loss stop errs safe.
-        this.realized -= e.stake;
+      } else if (++e.tries === MAX_TRIES) {
         log('closed', { id, reason: 'not found on chain; counted as a loss', pnl: money(-e.stake) });
-        this.ended.delete(id);
       }
     }
     if (this.h.sender.canSend && b.owed + b.custody > 0n && Date.now() - this.lastCollect > 300_000) {
@@ -199,11 +237,13 @@ export async function heldBy(h: Handles): Promise<Held[]> {
   }));
 }
 
-/** Today's realized result (UTC), from the chain. */
-export async function realizedToday(h: Handles): Promise<bigint> {
-  const since = dayStart();
-  const list = h.game === 'minute' ? await h.minute.history({ since }) : await h.knockout.history({ since });
-  return list.reduce((s, x) => s + x.pnl, 0n);
+/** The wallet's realized result today (UTC) in both games, from the chain, in full or a refusal. */
+export async function todayResult(h: Pick<Handles, 'knockout' | 'minute'>, clock = () => dayStart()): Promise<bigint> {
+  for (;;) {
+    const since = clock();
+    const both = [...(await h.knockout.history({ since })), ...(await h.minute.history({ since }))];
+    if (clock() === since) return both.reduce((s, x) => s + x.pnl, 0n); // else midnight passed, and this is yesterday's result
+  }
 }
 
 /** Intents that share a group (the two sides of a straddle) go in one transaction. */

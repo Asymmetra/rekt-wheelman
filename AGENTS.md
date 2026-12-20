@@ -26,7 +26,8 @@ is the short guide to trading with the CLI.
 Run `node src/cli.ts <command> -o json` (or `wheelman <command> -o json` after `npm link`). Every
 command prints one line, `{"ok": true, "data"}` or `{"ok": false, "error": {"category", "code",
 "message", "retryable"}}`, and exits 0 on ok, 1 on an error, 2 on a bad flag. Send a command again only
-when `retryable` is true; a `send` error with code `UNCONFIRMED` means: run `positions` first.
+when `retryable` is true; a `send` error with code `UNCONFIRMED` means: run `positions` first. `HISTORY_INCOMPLETE` means: nothing was
+opened, because today's result cannot be read in full; `today: null` in `positions` is not known, not zero.
 
 | command | sends money |
 |---|---|
