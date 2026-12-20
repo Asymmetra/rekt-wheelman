@@ -126,6 +126,8 @@ and holds no model key.
   was cancelled, that is past that time, or whose client closed the connection (`TOO_LATE`: that open was not sent). An
   argument with a wrong type or an unknown name is refused (`BAD_ARGUMENT`). A request that your RPC endpoint does not
   answer in 10 s counts as failed, and is tried again.
+- **The daily loss stop needs the whole day.** If your RPC endpoint does not return every transaction of today, or today
+  has more than 1,000, an open is refused (`HISTORY_INCOMPLETE`) and `positions` shows `today` as null.
 - **The venue closes positions.** A position ends at its barrier (the stake is gone), at its
   take-profit, at its timer, or after a close request. The venue's keepers send every close. A
   Minute round runs on Minute's clock and has no early close.

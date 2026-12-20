@@ -13,6 +13,7 @@ import {
 import { ata, bundleOf, linked, marketSymbol, referrerToLink, type KnockoutClientOptions, type Settlement, type Side } from './client.ts';
 import { Refusal } from './errors.ts';
 import { payoutAt, scaled, termsFor } from './paper.ts';
+import { settledSince } from './history.ts';
 import { CLOCK, transact, type Bundle, type Sender } from './rpc.ts';
 
 export interface RoundOrder {
@@ -154,16 +155,13 @@ export function createMinuteClient(o: KnockoutClientOptions) {
   };
 
   async function history(opts: { since?: number; limit?: number } = {}): Promise<Settlement[]> {
-    let limit = opts.limit ?? 100;
-    if (opts.since !== undefined) {
-      const sigs = await o.rpc.conn.getSignaturesForAddress(book, { limit: 1000 }, 'confirmed');
-      limit = sigs.filter((s) => (s.blockTime ?? 0) >= opts.since!).length;
-      if (limit === 0) return [];
-    }
     const [c, mc] = await o.rpc.conn.getMultipleAccountsInfo([configPda().address, minuteConfigPda().address], 'confirmed');
-    const h = await readTradeHistory(reader, player.address, decodeConfig(new Uint8Array(c!.data)), { limit });
+    const config = decodeConfig(new Uint8Array(c!.data));
+    const trades = opts.since === undefined
+      ? (await readTradeHistory(reader, player.address, config, { limit: opts.limit ?? 100 })).trades
+      : await settledSince(o.rpc.conn, reader, book, player.address, config, opts.since);
     const minute = decodeMinuteConfig(new Uint8Array(mc!.data));
-    return h.trades.filter((t) => opts.since === undefined || (t.settledAt ?? 0) >= opts.since).map((t) => settlementOf(t, minute, null));
+    return trades.map((t) => settlementOf(t, minute, null));
   }
 
   async function settlement(seq: bigint, gross: bigint | null = null): Promise<Settlement | null> {

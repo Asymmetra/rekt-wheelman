@@ -17,6 +17,7 @@ import {
 import { MARKETS } from './config.ts';
 import { Refusal } from './errors.ts';
 import { payoutAt, scaled, termsFor } from './paper.ts';
+import { settledSince } from './history.ts';
 import type { SendFacts } from './opens.ts';
 import { CLOCK, transact, type Bundle, type Rpc, type Sender } from './rpc.ts';
 
@@ -310,17 +311,13 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
     reason: t.reason, settledAt: t.settledAt, signature: t.signature,
   });
 
-  /** Settled positions, newest first. `since` (unix seconds) reads only that far back. */
+  /** Settled positions, newest first. `since` (unix seconds) reads that far back, in full or not at all. */
   async function history(opts: { since?: number; limit?: number } = {}): Promise<Settlement[]> {
-    let limit = opts.limit ?? 100;
-    if (opts.since !== undefined) {
-      const sigs = await o.rpc.conn.getSignaturesForAddress(book, { limit: 1000 }, 'confirmed');
-      limit = sigs.filter((s) => (s.blockTime ?? 0) >= opts.since!).length;
-      if (limit === 0) return [];
-    }
     const config = decodeConfig(new Uint8Array((await o.rpc.conn.getAccountInfo(configPda().address, 'confirmed'))!.data));
-    const h = await readTradeHistory(reader, owner, config, { limit });
-    return h.trades.filter((t) => opts.since === undefined || (t.settledAt ?? 0) >= opts.since).map(settlementOf);
+    const trades = opts.since === undefined
+      ? (await readTradeHistory(reader, owner, config, { limit: opts.limit ?? 100 })).trades
+      : await settledSince(o.rpc.conn, reader, book, owner, config, opts.since);
+    return trades.map(settlementOf);
   }
 
   /** What a closed position paid, or null while it is open or not found yet. */

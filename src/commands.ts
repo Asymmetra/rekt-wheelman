@@ -191,7 +191,7 @@ export async function positions(ctx: Ctx, a: Args) {
     return paperView(paper);
   }
   const h = await handles(ctx, { key: 'address' }, false);
-  const [k, r, b, today] = await Promise.all([h.knockout.positions(), h.minute.rounds(), balances(h.rpc, h.owner, h.sender.payer), todayResult(h)]);
+  const [k, r, b, today] = await Promise.all([h.knockout.positions(), h.minute.rounds(), balances(h.rpc, h.owner, h.sender.payer), todayResult(h).catch(hole)]);
   return {
     owner: h.owner.toBase58(),
     positions: k.map((p) => ({
@@ -200,9 +200,14 @@ export async function positions(ctx: Ctx, a: Args) {
     })),
     rounds: r.map((x) => ({ id: x.seq.toString(), market: x.market, side: x.side, total: usdc(x.total), entryPrice: x.entryPrice, deadline: x.deadline })),
     balances: { sol: b.sol, usdc: usdc(b.usdc), owed: usdc(b.owed), minuteAccount: usdc(b.custody), feePayerSol: b.payerSol },
-    today: usdc(today),
+    today: today === null ? null : usdc(today), // null: it cannot be read in full now, and a partial sum would mislead
   };
 }
+
+const hole = (e: unknown): null => {
+  if (e instanceof Refusal && e.code === 'HISTORY_INCOMPLETE') return null;
+  throw e;
+};
 
 const todayResult = async (h: Handles) => (await realizedToday({ ...h, game: 'knockout' })) + (await realizedToday({ ...h, game: 'minute' }));
 

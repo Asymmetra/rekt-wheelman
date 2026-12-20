@@ -147,8 +147,8 @@ export async function serve(ctx: cmd.Ctx, o: { mode: Mode; input?: NodeJS.Readab
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<never>((_, no) => {
       timer = setTimeout(() => {
+        if (turn.state === 'waiting') turn.state = 'left'; // so that no clock can make it sendable, or read, after this answer
         if (turn.sent !== null) return no(unconfirmed(turn.sent));
-        if (turn.state === 'waiting') turn.state = 'left'; // so that no clock can make it sendable again after this answer
         if (tool.annotations.readOnlyHint) return no(new Refusal('rpc', 'TOO_LATE', 'the endpoint did not answer in time', true));
         if (tool.opens) return no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time, so no open was sent', true));
         no(new Refusal('send', 'TOO_LATE', 'the endpoint did not answer in time: the close may still go out, and asking for it again is safe', true));
