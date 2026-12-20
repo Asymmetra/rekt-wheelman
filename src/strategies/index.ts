@@ -40,11 +40,10 @@ export interface Context {
   range(seconds: number): { low: number; high: number } | null;
   positions: Position[];
   params: Params;
-  /**
-   * Free memory for the strategy. It lasts as long as the process. When an open has to wait (the loop could not check it yet, or
-   * opens are on hold), what the strategy wrote in that tick is taken back, so it can ask again.
-   */
+  /** Free memory for the strategy. It lasts as long as the process. */
   memory: Record<string, unknown>;
+  /** True when the last call asked for an open that the loop did not try: opens are on hold, or a limit could not be checked yet. */
+  openWaited?: boolean;
 }
 
 export type Params = Record<string, number | bigint | string>;

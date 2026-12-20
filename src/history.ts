@@ -134,7 +134,7 @@ async function current<T>(failed: string, read: () => Promise<T>): Promise<T> {
       return await read();
     } catch (e) {
       if ((e as { code?: unknown }).code !== BEHIND) throw incomplete(`the endpoint ${failed}`);
-      if (attempt === 3) throw incomplete('the endpoint is behind the chain');
+      if (attempt === 3) throw incomplete('the endpoint is behind the chain', 5_000);
       await new Promise((r) => setTimeout(r, 400));
     }
   }

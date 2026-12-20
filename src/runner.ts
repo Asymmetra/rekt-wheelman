@@ -60,6 +60,7 @@ export async function trade(o: {
   const memory: Record<string, unknown> = {};
   const lastRefusal = new Map<string, number>();
   let lastEval = 0;
+  let openWaited = false;
   const hold: Hold = { open: 0, closes: new Map() };
   for await (const tick of o.source.ticks([o.market], o.signal)) {
     if (tick.market !== o.market) continue;
@@ -71,16 +72,11 @@ export async function trade(o: {
     const ctx: Context = {
       now: tick.time, market: o.market, price: tick.price,
       priceAgo: (s) => history.priceAgo(tick.time, s), range: (s) => history.range(tick.time, s),
-      positions: o.broker.positions(), params: o.params, memory,
-    };
-    const before = copy(memory);
-    const askAgain = () => {
-      for (const k of Object.keys(memory)) delete memory[k];
-      Object.assign(memory, before);
+      positions: o.broker.positions(), params: o.params, memory, openWaited,
     };
     const asked = o.strategy.onTick(ctx);
     const intents = asked.filter((i) => tick.time >= (i.kind === 'close' ? (hold.closes.get(i.id) ?? 0) : hold.open));
-    if (tick.time < hold.open && asked.some((i) => i.kind !== 'close')) askAgain();
+    openWaited = tick.time < hold.open && asked.some((i) => i.kind !== 'close');
     if (intents.length === 0) continue;
 
     const execute = async (allowed: Intent[]) => {
@@ -115,7 +111,7 @@ export async function trade(o: {
     } catch (e) {
       if (!isIncomplete(e)) throw e;
       say('open', e.message);
-      askAgain();
+      openWaited = true;
       hold.open = Math.max(hold.open, tick.time + e.waitMs);
       continue;
     }
@@ -125,14 +121,6 @@ export async function trade(o: {
     else hold.open = Math.max(hold.open, tick.time + OPEN_HOLD_MS);
   }
 }
-
-const copy = (memory: Record<string, unknown>): Record<string, unknown> => {
-  try {
-    return structuredClone(memory);
-  } catch {
-    return { ...memory }; // it holds something that cannot be cloned, such as a function
-  }
-};
 
 /** A position that was held and is not any more. `result` is what the chain says it paid, or null until that is found. */
 interface Ended {
@@ -189,7 +177,7 @@ export class Live implements Broker {
     let timer: NodeJS.Timeout | undefined;
     const began = Date.now();
     const settled = await Promise.race([read, new Promise<never>((_, no) => {
-      timer = setTimeout(() => { this.patience = SLOW_TODAY_MS; no(late); }, this.patience);
+      timer = setTimeout(() => { this.patience = SLOW_TODAY_MS; no(late); }, this.positions().length > 0 ? TODAY_MS : this.patience); // a close must not wait longer
     })]).finally(() => clearTimeout(timer));
     if (Date.now() - began < TODAY_MS) this.patience = TODAY_MS;
     for (const s of settled[this.h.game]) {

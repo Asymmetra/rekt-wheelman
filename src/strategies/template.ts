@@ -23,6 +23,7 @@ export const template: Strategy = {
     //   ctx.positions  this wallet's positions on ctx.market (id, side, stake, entry, openedMs, closing)
     //   ctx.params     the values from PARAM_* in .env, inside the bounds above
     //   ctx.memory     an object you may write to; it lasts as long as the process
+    //   ctx.openWaited true when the open you asked for last time was not tried yet: ask again if you still want it
     //
     // Example: open a long when the price is above where it was lookback_s ago.
     //   const past = ctx.priceAgo(ctx.params.lookback_s as number);

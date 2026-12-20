@@ -40,9 +40,10 @@ export const minuteSchedule: Strategy = {
     const hour = new Date(ctx.now).getUTCHours();
     const p = ctx.params as { every_n: number; side: string; start_hour_utc: number; end_hour_utc: number; stake_usdc: bigint };
     if (hour < p.start_hour_utc || hour >= p.end_hour_utc) return [];
-    if (minute % p.every_n !== 0 || ctx.memory.lastMinute === minute) return [];
+    const again = ctx.openWaited === true && ctx.memory.lastMinute === minute; // the round of this minute was asked for and not tried
+    if (minute % p.every_n !== 0 || (ctx.memory.lastMinute === minute && !again)) return [];
     ctx.memory.lastMinute = minute;
-    const played = (ctx.memory.played as number | undefined) ?? 0;
+    const played = ((ctx.memory.played as number | undefined) ?? 0) - (again ? 1 : 0);
     ctx.memory.played = played + 1;
     const side = p.side === 'alternate' ? (played % 2 === 0 ? 'long' : 'short') : (p.side as 'long' | 'short');
     return [{ kind: 'round', side, stake: p.stake_usdc }];

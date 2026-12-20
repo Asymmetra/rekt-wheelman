@@ -388,6 +388,9 @@ test('an ended position counts on the day it ended, not on the next', async (t) 
 test("today's result is waited for 3 s, and 10 s after a late answer; a read that began earlier is never used", async (t) => {
   t.mock.method(console, 'log', () => {});
   const { w, live } = await bot();
+  w.held = [];
+  await live.refresh();
+  await live.today();
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 0, 1, 12) });
   let release = (_: unknown[]) => {};
   w.chain = () => new Promise((r) => { release = r; });
@@ -399,25 +402,63 @@ test("today's result is waited for 3 s, and 10 s after a late answer; a read tha
   assert.deepEqual([await answer(2_999), await answer(3_000)], ['used', 'late']);
   assert.deepEqual([await answer(9_999), await answer(10_000)], ['used', 'late'], 'a slow endpoint');
   assert.deepEqual([await answer(1_000), await answer(3_000)], ['used', 'late'], 'it was quick again');
+  w.held = [held];
+  await live.refresh();
+  assert.deepEqual([await answer(3_000), await answer(3_000)], ['late', 'late'], 'never longer while there is something to close');
 });
 
-test('an open that had to wait is asked for again: the strategy forgets that tick', async (t) => {
-  t.mock.method(console, 'log', () => {});
-  const sent: number[] = [];
-  let reads = 0;
+/** The loop on a broker whose first read of today's result is late, and whose first send may be refused. */
+async function waiting(strategy: unknown, params: unknown, n: number, refuseFirst = false) {
   const start = Date.UTC(2026, 0, 1, 12);
-  const { minuteSchedule } = await import('../src/strategies/minute.ts');
+  const sent: [string, number][] = [];
+  let reads = 0;
+  let opens = 0;
   await trade({
-    market: 'BTC', params: { every_n: 60, side: 'alternate', start_hour_utc: 0, end_hour_utc: 24, stake_usdc: 1_000_000n } as never, signal: new AbortController().signal,
-    source: ticks(120, start), strategy: minuteSchedule, limits: { maxStake: 1_000_000n, maxOpen: 9, dailyLoss: 5_000_000n, minBalance: 0n },
+    market: 'BTC', params: params as never, signal: new AbortController().signal, source: ticks(n, start), strategy: strategy as never,
+    limits: { maxStake: 1_000_000n, maxOpen: 9, dailyLoss: 5_000_000n, minBalance: 0n },
     broker: {
       onTick: async () => {}, positions: () => [], beforeAct: async () => {},
-      today: async () => { if (++reads === 1) throw new Refusal('rpc', 'HISTORY_INCOMPLETE', 'late', true, 5_000); return 0n; },
+      today: async () => { if (++reads === 1 && !refuseFirst) throw new Refusal('rpc', 'HISTORY_INCOMPLETE', 'late', true, 5_000); return 0n; },
       book: (todayPnl) => ({ open: 0, atStake: 0n, free: 10_000_000n, held: 0n, todayPnl, sol: 1 }),
-      execute: async (intents, now) => { assert.equal((intents[0] as { side: string }).side, 'long', 'the first round, not the second'); sent.push((now - start) / 1000); return { open: 0, closes: new Map() }; },
+      execute: async (intents, now) => {
+        for (const i of intents) sent.push([i.kind === 'close' ? 'close' : i.side, (now - start) / 1000]);
+        const refused = refuseFirst && intents.some((i) => i.kind !== 'close') && ++opens === 1;
+        return { open: refused ? now + 600_000 : 0, closes: new Map() };
+      },
     },
   });
-  assert.deepEqual(sent, [5]);
+  return sent;
+}
+
+test('minute-schedule asks again for a round that had to wait, and keeps its side', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { minuteSchedule } = await import('../src/strategies/minute.ts');
+  const params = { every_n: 1, side: 'alternate', start_hour_utc: 0, end_hour_utc: 24, stake_usdc: 1_000_000n };
+  assert.deepEqual(await waiting(minuteSchedule, params, 130), [['long', 5], ['short', 60], ['long', 120]]);
+});
+
+test('the memory of a strategy is its own: nothing is taken back when an open has to wait', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  class Counter { n = 0; add() { this.n += 1; } }
+  const kept = new Counter();
+  let waited = 0;
+  const strategy = { onTick: (c: { memory: Record<string, unknown>; openWaited: boolean; now: number }) => {
+    const counter = (c.memory.counter ??= kept) as Counter;
+    counter.add();
+    if (c.openWaited) waited += 1;
+    if (counter.n <= 3) return [wanted, ...(c.memory.closed === true ? [] : [(c.memory.closed = true, { kind: 'close', id: '1' })])];
+    return [];
+  } };
+  assert.deepEqual(await waiting(strategy, {}, 20), [['close', 0]]);
+  assert.deepEqual([kept.n, waited], [20, 3], 'told on the tick after each open that waited');
+});
+
+test('an open that was tried and refused is not called waiting; one during the hold after it is', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const flags: boolean[] = [];
+  const strategy = { onTick: (c: { openWaited: boolean }) => { flags.push(c.openWaited); return flags.length <= 2 ? [wanted] : []; } };
+  assert.deepEqual(await waiting(strategy, {}, 5, true), [['long', 0]]);
+  assert.deepEqual(flags, [false, false, true, false, false]);
 });
 
 test('the history is read no older than the positions were', async () => {
