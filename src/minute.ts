@@ -68,6 +68,7 @@ export function createMinuteClient(o: KnockoutClientOptions) {
   const signer = o.signer?.publicKey ?? owner;
   const sender: Sender = { rpc: o.rpc, payer: signer, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, canSend: o.canSend, notes: o.notes, turn: o.turn };
   const reader = historyReader(o.rpc.conn, o.store);
+  let seen = 0; // the newest slot at which `rounds` read the book: `history` reads nothing older
   let lookupTables: AddressLookupTableAccount[] | null = null;
 
   async function read(symbol: string) {
@@ -84,8 +85,9 @@ export function createMinuteClient(o: KnockoutClientOptions) {
   }
 
   async function rounds(): Promise<RoundInfo[]> {
-    const [p, b] = await o.rpc.conn.getMultipleAccountsInfo([player.address, book], 'confirmed');
-    if (p === null || b === null) return [];
+    const { context, value: [p, b] } = await o.rpc.conn.getMultipleAccountsInfoAndContext([player.address, book], 'confirmed');
+    seen = Math.max(seen, context.slot);
+    if (p == null || b == null) return [];
     const venueBook = decodeTraderAccount(new Uint8Array(b.data));
     return decodePlayerAccount(new Uint8Array(p.data)).rounds.flatMap((r) => {
       // A round whose venue position is gone has ended; Minute records it later.
@@ -159,7 +161,7 @@ export function createMinuteClient(o: KnockoutClientOptions) {
     const config = decodeConfig(new Uint8Array(c!.data));
     const trades = opts.since === undefined
       ? (await readTradeHistory(reader, player.address, config, { limit: opts.limit ?? 100 })).trades
-      : await settledSince({ conn: o.rpc.conn, reader, book, owner: player.address, config, since: opts.since });
+      : await settledSince({ conn: o.rpc.conn, reader, book, owner: player.address, config, since: opts.since, seen });
     const minute = decodeMinuteConfig(new Uint8Array(mc!.data));
     return trades.map((t) => settlementOf(t, minute, null));
   }

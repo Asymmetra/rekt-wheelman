@@ -154,6 +154,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
   const authority = o.signer?.publicKey ?? owner;
   const sender: Sender = { rpc: o.rpc, payer: authority, signer: o.signer, maxPriorityFee: o.maxPriorityFee ?? 100_000, tip: o.tip ?? null, canSend: o.canSend, notes: o.notes, turn: o.turn };
   const reader = historyReader(o.rpc.conn, o.store);
+  let seen = 0; // the newest slot at which `positions` read the book: `history` reads nothing older
   let vaultToken: Promise<{ address: PublicKey; mint: PublicKey }> | null = null;
 
   /** The vault's token account and the USDC mint: fixed, read once. */
@@ -285,8 +286,9 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
 
   async function positions(): Promise<PositionInfo[]> {
     const markets = MARKETS.map((s) => marketPda(assetId(s)).address);
-    const [b, k, c, ...m] = await o.rpc.conn.getMultipleAccountsInfo([book, CLOCK, configPda().address, ...markets], 'confirmed');
-    if (b === null) return [];
+    const { context, value: [b, k, c, ...m] } = await o.rpc.conn.getMultipleAccountsInfoAndContext([book, CLOCK, configPda().address, ...markets], 'confirmed');
+    seen = Math.max(seen, context.slot);
+    if (b == null) return [];
     const clock = clockOf(new Uint8Array(k!.data));
     const config = decodeConfig(new Uint8Array(c!.data));
     const marketOf = new Map(markets.map((a, i) => [toHex(a), m[i] == null ? null : decodeMarket(new Uint8Array(m[i]!.data))]));
@@ -316,7 +318,7 @@ export function createKnockoutClient(o: KnockoutClientOptions) {
     const config = decodeConfig(new Uint8Array((await o.rpc.conn.getAccountInfo(configPda().address, 'confirmed'))!.data));
     const trades = opts.since === undefined
       ? (await readTradeHistory(reader, owner, config, { limit: opts.limit ?? 100 })).trades
-      : await settledSince({ conn: o.rpc.conn, reader, book, owner, config, since: opts.since });
+      : await settledSince({ conn: o.rpc.conn, reader, book, owner, config, since: opts.since, seen });
     return trades.map(settlementOf);
   }
 

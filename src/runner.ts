@@ -33,8 +33,9 @@ export interface Hold {
   open: number;
   closes: Map<string, number>;
 }
-/** Reads before an ended position with no result is taken as lost. */
+/** Reads before the log says that an ended position has no result. After that it is looked for once a minute. */
 const MAX_TRIES = 10;
+const SLOW_TRY_MS = 60_000;
 /** A close is tried again at least this often: holding one back can only cost its owner. */
 const CLOSE_HOLD_MS = 30_000;
 /** After the loss stop refused every open of a tick, opens wait this long. */
@@ -44,6 +45,8 @@ const OPEN_HOLD_MS = 30_000;
  * The read goes on after that, and what it fetched is kept for the next one.
  */
 const TODAY_MS = 3_000;
+/** After a late answer the next read gets this long: on a slow endpoint every read takes more than 3 s, and no open would ever pass. */
+const SLOW_TODAY_MS = 10_000;
 
 /** The slow read that backs up the stream: the bot reads its accounts at least this often. */
 const POLL_MS = 30_000;
@@ -70,7 +73,14 @@ export async function trade(o: {
       priceAgo: (s) => history.priceAgo(tick.time, s), range: (s) => history.range(tick.time, s),
       positions: o.broker.positions(), params: o.params, memory,
     };
-    const intents = o.strategy.onTick(ctx).filter((i) => tick.time >= (i.kind === 'close' ? (hold.closes.get(i.id) ?? 0) : hold.open));
+    const before = copy(memory);
+    const askAgain = () => {
+      for (const k of Object.keys(memory)) delete memory[k];
+      Object.assign(memory, before);
+    };
+    const asked = o.strategy.onTick(ctx);
+    const intents = asked.filter((i) => tick.time >= (i.kind === 'close' ? (hold.closes.get(i.id) ?? 0) : hold.open));
+    if (tick.time < hold.open && asked.some((i) => i.kind !== 'close')) askAgain();
     if (intents.length === 0) continue;
 
     const execute = async (allowed: Intent[]) => {
@@ -105,6 +115,7 @@ export async function trade(o: {
     } catch (e) {
       if (!isIncomplete(e)) throw e;
       say('open', e.message);
+      askAgain();
       hold.open = Math.max(hold.open, tick.time + e.waitMs);
       continue;
     }
@@ -113,6 +124,23 @@ export async function trade(o: {
     if (allowed.length > 0) await execute(allowed);
     else hold.open = Math.max(hold.open, tick.time + OPEN_HOLD_MS);
   }
+}
+
+const copy = (memory: Record<string, unknown>): Record<string, unknown> => {
+  try {
+    return structuredClone(memory);
+  } catch {
+    return { ...memory }; // it holds something that cannot be cloned, such as a function
+  }
+};
+
+/** A position that was held and is not any more. `result` is what the chain says it paid, or null until that is found. */
+interface Ended {
+  stake: bigint;
+  day: number;
+  tries: number;
+  nextTry: number;
+  result: Settlement | null;
 }
 
 /** Positions as a strategy sees them, with their market. */
@@ -129,8 +157,9 @@ export class Live implements Broker {
   private held: Held[] = [];
   private otherGame: Held[] = []; // it counts in the limits; the strategy does not see it
   private resolving = false;
+  private patience = TODAY_MS;
   private known = new Map<string, bigint>(); // open id -> stake, to see a position end
-  private ended = new Map<string, { stake: bigint; tries: number; day: number }>(); // ended, its result not found yet
+  private ended = new Map<string, Ended>(); // kept until the history has it, or its day is over
   private wallet = { usdc: 0n, owed: 0n, custody: 0n, payerSol: 0 };
 
   constructor(h: Handles, market: string) {
@@ -146,7 +175,10 @@ export class Live implements Broker {
     if (this.dirty || Date.now() - this.lastRead > POLL_MS) await this.refresh();
   }
 
-  /** From the chain. A position that this bot saw end today, with no result found yet, counts as a full loss. */
+  /**
+   * From the chain. A position that this bot saw end today and that the history does not have yet counts too: with its result,
+   * or as a full loss until that is found.
+   */
   async today(): Promise<bigint> {
     const late = incomplete('it is still being read', 5_000);
     if (this.reading !== null) throw late; // it started before now, so its answer may be too old to use
@@ -155,11 +187,25 @@ export class Live implements Broker {
     const done = () => { this.reading = null; };
     read.then(done, done);
     let timer: NodeJS.Timeout | undefined;
-    const settled = await Promise.race([read, new Promise<never>((_, no) => { timer = setTimeout(() => no(late), TODAY_MS); })])
-      .finally(() => clearTimeout(timer));
-    for (const s of settled[this.h.game]) this.found(s.seq.toString(), s);
+    const began = Date.now();
+    const settled = await Promise.race([read, new Promise<never>((_, no) => {
+      timer = setTimeout(() => { this.patience = SLOW_TODAY_MS; no(late); }, this.patience);
+    })]).finally(() => clearTimeout(timer));
+    if (Date.now() - began < TODAY_MS) this.patience = TODAY_MS;
+    for (const s of settled[this.h.game]) {
+      const id = s.seq.toString();
+      const e = this.ended.get(id);
+      if (e !== undefined && e.result === null) closed(id, s);
+      this.ended.delete(id);
+    }
     const day = utcDay(Date.now());
-    return [...this.ended.values()].filter((e) => e.day === day).reduce((s, e) => s - e.stake, sum(settled));
+    let total = sum(settled);
+    for (const e of this.ended.values()) {
+      if (e.day !== day) continue;
+      if (e.result === null) total -= e.stake;
+      else if (e.result.settledAt === null || utcDay(e.result.settledAt * 1000) === day) total += e.result.pnl; // else it was yesterday's
+    }
+    return total;
   }
 
   positions(): Position[] {
@@ -205,7 +251,8 @@ export class Live implements Broker {
     this.lastRead = Date.now();
     this.dirty = false;
     const now = new Set(held.map((p) => p.id));
-    for (const [id, stake] of this.known) if (!now.has(id)) this.ended.set(id, { stake, tries: 0, day: utcDay(Date.now()) });
+    for (const [id, stake] of this.known) if (!now.has(id)) this.ended.set(id, { stake, day: utcDay(Date.now()), tries: 0, nextTry: 0, result: null });
+    for (const id of now) this.ended.delete(id); // held after all: an older node had left it out
     this.known = new Map(held.map((p) => [p.id, p.stake]));
     void this.resolve(); // beside the loop: a close never waits for the result of another position
     if (this.h.sender.canSend && b.owed + b.custody > 0n && Date.now() - this.lastCollect > 300_000) {
@@ -222,24 +269,23 @@ export class Live implements Broker {
     }
   }
 
-  private found(id: string, s: Settlement): void {
-    if (this.ended.delete(id)) log('closed', { id, reason: s.reason, payout: money(s.payout), pnl: money(s.pnl) });
-  }
-
   /** Look for the result of each position that ended. One read at a time; one that fails is made again after the next refresh. */
   private async resolve(): Promise<void> {
     if (this.resolving) return;
     this.resolving = true;
     try {
       for (const [id, e] of this.ended) {
-        if (e.tries >= MAX_TRIES) {
-          if (e.day !== utcDay(Date.now())) this.ended.delete(id);
-          continue;
-        }
-        const s = this.h.game === 'minute' ? await this.h.minute.settlement(BigInt(id), e.stake) : await this.h.knockout.settlement(BigInt(id));
-        if (s !== null) this.found(id, s);
-        else if (++e.tries === MAX_TRIES && this.ended.has(id)) {
-          log('closed', { id, reason: 'not found on chain; counted as a loss', pnl: money(-e.stake) });
+        if (e.day !== utcDay(Date.now()) && (e.result !== null || e.tries >= MAX_TRIES)) this.ended.delete(id);
+        else if (e.result === null && Date.now() >= e.nextTry) {
+          const s = this.h.game === 'minute' ? await this.h.minute.settlement(BigInt(id), e.stake) : await this.h.knockout.settlement(BigInt(id));
+          if (this.ended.get(id) !== e) continue; // the history had it first, or it is held after all
+          if (s !== null) {
+            e.result = s;
+            closed(id, s);
+          } else if (++e.tries >= MAX_TRIES) {
+            e.nextTry = Date.now() + SLOW_TRY_MS;
+            if (e.tries === MAX_TRIES) log('closed', { id, reason: 'not found on chain; counted as a loss until it is', pnl: money(-e.stake) });
+          }
         }
       }
     } catch {
@@ -263,6 +309,8 @@ export async function heldBy(h: Handles): Promise<Held[]> {
   }));
 }
 
+const closed = (id: string, s: Settlement) => log('closed', { id, reason: s.reason, payout: money(s.payout), pnl: money(s.pnl) });
+
 type SettledToday = Record<Game, Settlement[]>;
 const sum = (t: SettledToday) => [...t.knockout, ...t.minute].reduce((s, x) => s + x.pnl, 0n);
 
@@ -275,7 +323,9 @@ export async function settledToday(h: Pick<Handles, 'knockout' | 'minute'>, cloc
       if (clock() === since) return { knockout, minute }; // else midnight passed, and this is yesterday's result
     }
   } catch (e) {
-    throw isIncomplete(e) ? e : incomplete('the endpoint did not answer a read');
+    if (isIncomplete(e)) throw e;
+    log('today-unread', { why: e instanceof Error ? e.message : String(e) });
+    throw incomplete('a read failed; the log says why');
   }
 }
 /** The wallet's realized result today. */

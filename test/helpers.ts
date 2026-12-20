@@ -51,6 +51,7 @@ export function fakeRpc(accounts = new Map<string, AccountInfo<Buffer>>(), simul
   const conn = {
     // Read live: a test may add an account after the connection exists.
     getMultipleAccountsInfo: async (keys: PublicKey[]) => keys.map((k) => (k.equals(CLOCK) ? clockInfo : (accounts.get(k.toBase58()) ?? null))),
+    getMultipleAccountsInfoAndContext: async (keys: PublicKey[]) => ({ context: { slot: 1000 }, value: await conn.getMultipleAccountsInfo(keys) }),
     getLatestBlockhash: async () => ({ blockhash: PublicKey.default.toBase58(), lastValidBlockHeight: 100 }),
     getRecentPrioritizationFees: async () => [],
     simulateTransaction: async () => ({ value: { ...simulate, logs: simulate.logs ?? [] } }),

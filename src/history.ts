@@ -77,10 +77,13 @@ export type HistoryConnection = Pick<Connection, 'getSignaturesForAddress' | 'ge
 /** The trades of `book` that settled at or after `since` (unix seconds), newest first. */
 export async function settledSince(o: {
   conn: HistoryConnection; reader: TransactionReader; book: PublicKey; owner: PublicKey; config: ConfigView; since: number;
+  /** The newest slot at which the caller saw the book. An older answer could still hold a position that the caller saw end. */
+  seen: number;
 }): Promise<ClosedTrade[]> {
   const { conn, since } = o;
   // The book first: the list that follows must be at least as new, and it must explain every position the book has numbered.
-  const account = await conn.getAccountInfoAndContext(o.book, 'confirmed').catch(() => { throw incomplete('the endpoint did not return the account'); });
+  const account = await current('did not return the account', () =>
+    conn.getAccountInfoAndContext(o.book, { commitment: 'confirmed', ...(o.seen > 0 ? { minContextSlot: o.seen } : {}) }));
   const view = account.value === null ? null : decodeTraderAccount(new Uint8Array(account.value.data));
   const { rows, whole } = await listSince(conn, o.book, since, account.context.slot);
 
@@ -124,20 +127,24 @@ export async function settledSince(o: {
   return h.trades.filter((t) => t.settledAt === null || t.settledAt >= since);
 }
 
+/** One read that names the slot it must be as new as. A node that is behind is asked again: it, or the next one, catches up. */
+async function current<T>(failed: string, read: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await read();
+    } catch (e) {
+      if ((e as { code?: unknown }).code !== BEHIND) throw incomplete(`the endpoint ${failed}`);
+      if (attempt === 3) throw incomplete('the endpoint is behind the chain');
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+}
+
 /** The transactions since a moment, newest first (the scan skips those that failed). `whole` when the list also reaches one that is older. */
 async function listSince(conn: HistoryConnection, book: PublicKey, since: number, minContextSlot: number) {
   const rows: Awaited<ReturnType<HistoryConnection['getSignaturesForAddress']>> = [];
-  const list = async (before: string | undefined) => {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await conn.getSignaturesForAddress(book, { limit: PAGE, minContextSlot, ...(before === undefined ? {} : { before }) }, 'confirmed');
-      } catch (e) {
-        if ((e as { code?: unknown }).code !== BEHIND) throw incomplete('the endpoint did not list the transactions');
-        if (attempt === 3) throw incomplete('the endpoint is behind the chain');
-        await new Promise((r) => setTimeout(r, 400));
-      }
-    }
-  };
+  const list = (before: string | undefined) => current('did not list the transactions', () =>
+    conn.getSignaturesForAddress(book, { limit: PAGE, minContextSlot, ...(before === undefined ? {} : { before }) }, 'confirmed'));
   let before: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     const listed = await list(before);

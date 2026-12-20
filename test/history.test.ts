@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Keypair, PublicKey, type AccountInfo } from '@solana/web3.js';
-import { FRESH_TRADER_ACCOUNT_BYTES, IDL, PROGRAM_ID, encodeValue, toHex, type ConfigView, type FrozenTx, type TransactionReader } from '@rekt-trading/1000x';
+import { FRESH_TRADER_ACCOUNT_BYTES, IDL, MINUTE_IDL, PROGRAM_ID, encodeValue, toHex, type ConfigView, type FrozenTx, type TransactionReader } from '@rekt-trading/1000x';
 import { USDC_MINT } from '../src/account.ts';
-import { ata } from '../src/client.ts';
+import { ata, createKnockoutClient } from '../src/client.ts';
 import { close, handles, makeCtx, open, positions, run, type Ctx } from '../src/commands.ts';
 import { Refusal } from '../src/errors.ts';
+import { createMinuteClient } from '../src/minute.ts';
 import { settledSince, wholeReader, type HistoryConnection } from '../src/history.ts';
 import { Live, settledToday, trade } from '../src/runner.ts';
 import { fakeHandles, fakeRpc, keypairFile, tempDir, tokenAccount } from './helpers.ts';
@@ -66,7 +67,7 @@ function world(w: World) {
     signatures: async () => { throw new Error('a second list'); },
     transaction: async (s: string) => { asked.push(s); const i = Number(s.slice(1)); return w.txs && i in w.txs ? w.txs[i] : tx(ours()); },
   } as unknown as TransactionReader;
-  return { read: () => settledSince({ conn, reader: wholeReader(inner), book: key, owner: key, config, since: SINCE }), asked, slots };
+  return { read: () => settledSince({ conn, reader: wholeReader(inner), book: key, owner: key, config, since: SINCE, seen: 0 }), asked, slots };
 }
 const incomplete = (p: Promise<unknown>, why = /./) =>
   assert.rejects(p, (e: Refusal) => e.code === 'HISTORY_INCOMPLETE' && e.category === 'rpc' && e.retryable && why.test(e.message));
@@ -298,56 +299,155 @@ test('a result that midnight made old is read again', async () => {
   assert.deepEqual(asked, [1, 1, 2, 2]);
 });
 
-test('the bot counts an ended position with no result yet as lost, and never uses a read that began earlier', async (t) => {
-  t.mock.method(console, 'log', () => {});
-  let release = (_: unknown[]) => {};
-  let slow = false;
-  let chain: unknown[] = [];
-  const { ctx } = await wallet(async () => (slow ? new Promise((r) => { release = r; }) : chain));
+/** A bot whose one position is held, with what the chain answers for it in the test's hands. */
+async function bot() {
+  const w = { held: [held] as unknown[], found: async (): Promise<unknown> => null, chain: async (): Promise<unknown[]> => [] };
+  const { ctx } = await wallet(() => w.chain());
   const h = await handles(ctx, { key: 'signer' }, true);
-  let now = [held];
-  h.knockout.positions = async () => now as never;
-  let found: unknown = null;
-  h.knockout.settlement = async () => found as never;
+  h.knockout.positions = async () => w.held as never;
+  h.knockout.settlement = (() => w.found()) as never;
   const live = new Live(h, 'BTC');
-  await live.refresh();
+  const refresh = async () => { await live.refresh(); await turn(); };
+  await refresh();
+  return { w, live, refresh };
+}
+const paid = (pnl: bigint, settledAt = Math.floor(Date.now() / 1000)) => ({ seq: 1n, pnl, payout: 0n, reason: 'x', settledAt });
+const late = (e: Refusal) => e.code === 'HISTORY_INCOMPLETE' && e.waitMs === 5_000;
+
+test('an ended position counts as lost until its result is found, then with its result until the history has it', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { w, live, refresh } = await bot();
   assert.equal(await live.today(), 0n);
-  now = [];
-  for (let i = 0; i < 12; i++) { await live.refresh(); await turn(); }
-  assert.equal(await live.today(), -1_000_000n, 'never found: lost for the rest of the day');
-  now = [{ ...held, seq: 2n }];
-  await live.refresh();
-  now = [];
-  found = { pnl: 5n, payout: 1n, reason: 'x' };
-  await live.refresh();
-  await turn();
-  assert.equal(await live.today(), -1_000_000n, 'found: the chain has it');
-  chain = [{ seq: 1n, pnl: 4_000_000n, payout: 5_000_000n, reason: 'x' }];
-  assert.equal(await live.today(), 4_000_000n, 'in the history after all: not counted as lost too');
-  slow = true;
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const first = live.today();
-  await assert.rejects(live.today(), (e: Refusal) => e.code === 'HISTORY_INCOMPLETE');
-  t.mock.timers.tick(2_999);
-  release([]);
-  assert.equal(await first, 0n);
-  const second = assert.rejects(live.today(), (e: Refusal) => e.code === 'HISTORY_INCOMPLETE' && e.waitMs === 5_000);
-  t.mock.timers.tick(3_000);
-  await second;
+  w.held = [];
+  await refresh();
+  assert.equal(await live.today(), -1_000_000n, 'no result yet');
+  w.found = async () => paid(-900_000n);
+  await refresh();
+  assert.equal(await live.today(), -900_000n, 'found, and the history of an older node does not have it');
+  w.chain = async () => [paid(-900_000n)];
+  assert.equal(await live.today(), -900_000n, 'in both: counted once');
+  w.chain = async () => [];
+  assert.equal(await live.today(), 0n, 'the history had it');
 });
 
-test('a position that was never found counts as lost on the day it ended, not on the next', async (t) => {
+test('a result found while the history is read still counts', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { w, live, refresh } = await bot();
+  let give = (_: unknown) => {};
+  let release = (_: unknown[]) => {};
+  w.held = [];
+  w.found = () => new Promise((r) => { give = r; });
+  w.chain = () => new Promise((r) => { release = r; });
+  await refresh();
+  const today = live.today();
+  give(paid(-1_000_000n));
+  await turn();
+  release([]);
+  assert.equal(await today, -1_000_000n);
+});
+
+test('a position that an older node left out is not lost, and a stake that came back late is not either', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1, 12) });
+  const { w, live, refresh } = await bot();
+  w.held = [];
+  await refresh();
+  w.held = [held];
+  await refresh();
+  assert.equal(await live.today(), 0n, 'held after all');
+  w.held = [];
+  let tries = 0;
+  w.found = async () => { tries += 1; return null; };
+  for (let i = 0; i < 15; i++) await refresh();
+  assert.equal(tries, 10);
+  w.found = async () => { tries += 1; return paid(0n); };
+  await refresh();
+  assert.equal(await live.today(), -1_000_000n);
+  t.mock.timers.setTime(Date.UTC(2026, 0, 1, 12, 1));
+  await refresh();
+  assert.deepEqual([await live.today(), tries], [0n, 11], 'looked for once a minute');
+});
+
+test('an ended position counts on the day it ended, not on the next', async (t) => {
   t.mock.method(console, 'log', () => {});
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 0, 1, 23, 59) });
-  const { ctx } = await wallet(async () => []);
-  const h = await handles(ctx, { key: 'signer' }, true);
-  let now = [held];
-  h.knockout.positions = async () => now as never;
-  const live = new Live(h, 'BTC');
-  await live.refresh();
-  now = [];
-  await live.refresh();
+  const { w, live, refresh } = await bot();
+  w.held = [];
+  await refresh();
   assert.equal(await live.today(), -1_000_000n);
   t.mock.timers.setTime(Date.UTC(2026, 0, 2, 0, 1));
   assert.equal(await live.today(), 0n);
+  w.held = [held];
+  await refresh();
+  w.held = [];
+  w.found = async () => paid(700_000n, Date.UTC(2026, 0, 1, 23, 59, 59) / 1000);
+  await refresh();
+  assert.equal(await live.today(), 0n, "seen today, and yesterday's result");
+});
+
+test("today's result is waited for 3 s, and 10 s after a late answer; a read that began earlier is never used", async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const { w, live } = await bot();
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.UTC(2026, 0, 1, 12) });
+  let release = (_: unknown[]) => {};
+  w.chain = () => new Promise((r) => { release = r; });
+  const answer = async (ms: number) => { const p = live.today().then(() => 'used', (e) => late(e) ? 'late' : e); t.mock.timers.tick(ms); await turn(); release([]); await turn(); return p; };
+  const first = live.today();
+  await assert.rejects(live.today(), late);
+  release([]);
+  await first;
+  assert.deepEqual([await answer(2_999), await answer(3_000)], ['used', 'late']);
+  assert.deepEqual([await answer(9_999), await answer(10_000)], ['used', 'late'], 'a slow endpoint');
+  assert.deepEqual([await answer(1_000), await answer(3_000)], ['used', 'late'], 'it was quick again');
+});
+
+test('an open that had to wait is asked for again: the strategy forgets that tick', async (t) => {
+  t.mock.method(console, 'log', () => {});
+  const sent: number[] = [];
+  let reads = 0;
+  const start = Date.UTC(2026, 0, 1, 12);
+  const { minuteSchedule } = await import('../src/strategies/minute.ts');
+  await trade({
+    market: 'BTC', params: { every_n: 60, side: 'alternate', start_hour_utc: 0, end_hour_utc: 24, stake_usdc: 1_000_000n } as never, signal: new AbortController().signal,
+    source: ticks(120, start), strategy: minuteSchedule, limits: { maxStake: 1_000_000n, maxOpen: 9, dailyLoss: 5_000_000n, minBalance: 0n },
+    broker: {
+      onTick: async () => {}, positions: () => [], beforeAct: async () => {},
+      today: async () => { if (++reads === 1) throw new Refusal('rpc', 'HISTORY_INCOMPLETE', 'late', true, 5_000); return 0n; },
+      book: (todayPnl) => ({ open: 0, atStake: 0n, free: 10_000_000n, held: 0n, todayPnl, sol: 1 }),
+      execute: async (intents, now) => { assert.equal((intents[0] as { side: string }).side, 'long', 'the first round, not the second'); sent.push((now - start) / 1000); return { open: 0, closes: new Map() }; },
+    },
+  });
+  assert.deepEqual(sent, [5]);
+});
+
+test('the history is read no older than the positions were', async () => {
+  const account = (idl: unknown, name: string, size: number) => {
+    const b = Buffer.alloc(size);
+    b.set((idl as { accounts: { name: string; discriminator: number[] }[] }).accounts.find((a) => a.name === name)!.discriminator);
+    return { data: b };
+  };
+  const venue = account(IDL, 'Config', 264);
+  const minute = account(MINUTE_IDL, 'MinuteConfig', 208);
+  const floors: unknown[] = [];
+  let slot = 900;
+  let behind = 1;
+  const conn = {
+    getAccountInfo: async () => venue,
+    getMultipleAccountsInfo: async () => [venue, minute],
+    getMultipleAccountsInfoAndContext: async (keys: unknown[]) => ({ context: { slot: slot-- }, value: keys.map(() => null) }),
+    getAccountInfoAndContext: async (_k: unknown, o: { minContextSlot?: number }) => {
+      floors.push(o.minContextSlot);
+      if (behind-- > 0) throw Object.assign(new Error('behind'), { code: -32016 });
+      return { context: { slot: 950 }, value: null };
+    },
+    getSignaturesForAddress: async () => [],
+  };
+  const o = { owner: key, signer: null, rpc: { conn }, canSend: false, notes: null, turn: null } as never;
+  const k = createKnockoutClient(o);
+  const m = createMinuteClient(o);
+  await k.history({ since: 1 });
+  for (const read of [() => k.positions(), () => k.positions(), () => m.rounds()]) await read();
+  await k.history({ since: 1 });
+  await m.history({ since: 1 });
+  assert.deepEqual(floors, [undefined, undefined, 900, 898], 'the newest slot that was seen');
 });
