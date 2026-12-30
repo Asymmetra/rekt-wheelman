@@ -5,7 +5,8 @@ Knockout and Minute. You run it on your own machine, with your own wallet and yo
 It uses the Rekt SDK, `@rekt-trading/1000x` from npm, for both games, and it sends nothing the risk
 limits have not allowed.
 
-**Status: 1.1.1, on mainnet.** Install it from npm as `@rekt-trading/wheelman`, or run it from a clone of this repository.
+**Status: live on mainnet.** Install it from npm as `@rekt-trading/wheelman`, or run it from a clone of this repository.
+`npm view @rekt-trading/wheelman version` prints the current release; [Changes](#changes) says what each one does.
 
 - Documentation: <https://docs.rekt.money>
 - Contact: support@asymmetra.xyz
@@ -318,6 +319,13 @@ you run Wheelman, with your own wallet; nobody hosts it for you.
 
 ## Changes
 
+- **1.2.1:** the daily loss limit needs the whole of today's result. When the endpoint cannot give all of it, an open is
+  refused with `HISTORY_INCOMPLETE`, which is safe to retry, and `positions` shows `today` as null. The commands and the
+  bot read today's result from the chain in the same way, for both games.
+- **1.2.0:** a lost answer to a send no longer leads to a second position: the next open first asks the chain about the
+  earlier one. Minute rounds work with a session key. `wheelman mcp --dry-run` only simulates, and `wheelman mcp --paper`
+  runs every tool on the paper account. The MCP server checks every argument, opens one position at a time and answers
+  within 45 seconds. `session status` shows what the key can really spend, and a session key gets 0.02 SOL by default.
 - **1.1.1:** works with `@rekt-trading/1000x` 0.10.0, which matches the upgraded venue. A Minute round on a market whose
   classic terms the venue cannot freeze is refused in paper mode as it is on chain (`ClassicTermsUnavailable`, 6394),
   and 6394 and `SideCoverCapReached` (6395) are reported in plain words.
