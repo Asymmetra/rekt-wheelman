@@ -1,8 +1,11 @@
 // The docs match the code: README's parameter tables, and .env.example's list of variables.
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { registry } from '../src/strategies/index.ts';
+import { History } from '../src/prices.ts';
+import { registry, type Context } from '../src/strategies/index.ts';
 
 const readme = readFileSync('README.md', 'utf8');
 const example = readFileSync('.env.example', 'utf8');
@@ -27,6 +30,31 @@ test('README adds the MCP server with the installed command, which the npm packa
     assert.ok(!row.includes('src/'), row);
     assert.ok(Object.keys(pkg.bin).some((b) => row.includes(`-- ${b} mcp`) || row.includes(`"${b}"`)), row);
   }
+});
+
+test('the strategy in README loads as an extra module and opens on a breakout, and only then', async () => {
+  const code = /```js\n(export const strategies[\s\S]*?)```/.exec(readme)?.[1];
+  assert.ok(code, 'README has no example strategy');
+  const file = join(mkdtempSync(join(tmpdir(), 'wheelman-docs-')), 'breakout.mjs');
+  writeFileSync(file, code);
+  const s = (await registry([file])).get('breakout')!;
+
+  const history = new History(2 * 3600 * 1000);
+  const memory = {};
+  const at = (second: number, price: number) => {
+    const now = second * 1000;
+    history.add({ market: 'BTC', time: now, price });
+    const ctx: Context = {
+      now, market: 'BTC', price, positions: [], params: { stake_usdc: 1_000_000n, window_s: 10 }, memory,
+      priceAgo: (n) => history.priceAgo(now, n), range: (n) => history.range(now, n),
+    };
+    // What README warns about: the current price is part of its own range.
+    assert.ok(!(price > (ctx.range(10)?.high ?? Infinity)));
+    return s.onTick(ctx).length;
+  };
+  for (let t = 0; t <= 20; t++) assert.equal(at(t, 100 + (t % 2)), 0, `no breakout at ${t} s`);
+  assert.equal(at(21, 102), 1, 'above the high of the window');
+  assert.equal(at(22, 102), 0, 'equal to the high is no breakout');
 });
 
 test('README names a version only under Changes, and the newest entry there is the version of the package', () => {

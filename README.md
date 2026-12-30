@@ -204,12 +204,50 @@ its timer. One wallet may hold both sides of a market.
 | `PARAM_START_HOUR_UTC` | 0 | 0 to 23 | the first hour of the window (UTC) |
 | `PARAM_END_HOUR_UTC` | 24 | 1 to 24 | the hour the window ends (UTC) |
 
-**`template`** (Knockout). A skeleton that never trades: copy `src/strategies/template.ts` to write
-your own. A strategy is `{ id, game, params, onTick(ctx) }`; `onTick` returns intents and sends
-nothing. Add it to `registry()` in `src/strategies/index.ts`, or load it with `EXTRA_STRATEGIES`.
+**`template`** (Knockout). A skeleton that never trades, with every field explained: `src/strategies/template.ts` in a
+clone, `dist/strategies/template.js` in the npm package.
 
 The venue's own bounds also apply: the stake must be inside the venue's limits (Minute's for a
 round), which Wheelman reads from the chain.
+
+### Write your own strategy
+
+A strategy is `{ id, game, description, params, onTick(ctx) }`. `onTick` runs about once a second, returns intents and
+sends nothing. Put it in a module that exports an array named `strategies`. This one opens a long when the price goes
+above its highest price of the last `window_s` seconds. Save it as `breakout.mjs`:
+
+```js
+export const strategies = [{
+  id: 'breakout',
+  game: 'knockout',
+  description: 'Open a long above the high of the window.',
+  params: {
+    stake_usdc: { kind: 'usdc', default: '1', min: '0.2', max: '1000', help: 'stake per position, in USDC' },
+    window_s: { kind: 'number', default: '1800', min: 5, max: 7200, help: 'the window, in seconds' },
+  },
+  onTick(ctx) {
+    const before = ctx.memory.range; // the window as it was at the last call, without the current price
+    ctx.memory.range = ctx.range(ctx.params.window_s);
+    if (!before || ctx.positions.length > 0 || ctx.price <= before.high) return [];
+    return [{ kind: 'open', side: 'long', stake: ctx.params.stake_usdc, takeProfitX: 2, timerS: 60 }];
+  },
+}];
+```
+
+Then name the file, from the folder you run in, and run it on paper:
+
+```sh
+EXTRA_STRATEGIES=./breakout.mjs STRATEGY=breakout wheelman run --paper
+```
+
+- **`ctx.range(seconds)` includes the current price**, so `ctx.price > ctx.range(1800).high` is never true. Compare
+  with the range of the call before, as above.
+- **Prices are kept for 2 hours, from when the bot starts.** `priceAgo` and `range` return null until the bot has seen
+  that many seconds, and always for more than 7,200. For a longer window, keep your own values in `ctx.memory`.
+- **A parameter of kind `usdc` is a stake:** Wheelman refuses a value above `MAX_STAKE_USDC`. Use kind `number` for any
+  other dollar amount.
+
+In a clone you can also add the strategy to `registry()` in `src/strategies/index.ts`.
 
 ## Configuration
 
@@ -241,7 +279,8 @@ blocks a close. It counts the worst case, every open stake lost, so no limit is 
 | `MIN_BALANCE_USDC` | 0 | leave the wallet below this, counting every open stake as lost |
 
 **Wheelman refuses to trade without a daily loss stop.** Today's loss is read from the chain, so a
-restart does not reset it. A session key adds the owner's own ceiling: its allowance and expiry.
+restart does not reset it. `MAX_STAKE_USDC` must not be above `DAILY_LOSS_USDC`, or Wheelman does not start: for a daily
+limit under 1, lower `MAX_STAKE_USDC` and `PARAM_STAKE_USDC` too, because both are 1 by default. A session key adds the owner's own ceiling: its allowance and expiry.
 
 ## Paper mode
 

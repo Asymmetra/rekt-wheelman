@@ -4,6 +4,8 @@
 // onTick runs once a second with the latest price. Return the intents you want; return [] to wait.
 // The risk guard checks each intent against your limits before anything is sent.
 //
+// A module for EXTRA_STRATEGIES exports an array: `export const strategies = [mine]`.
+//
 //   { kind: 'open', side, stake, takeProfitX, timerS }  a Knockout position (stake in USDC base units)
 //   { kind: 'close', id }                               ask the venue to close a Knockout position
 //   { kind: 'round', side, stake }                      a Minute round
@@ -20,6 +22,7 @@ export const template: Strategy = {
   onTick(ctx) {
     // Everything the strategy may read:
     //   ctx.now, ctx.price, ctx.priceAgo(seconds), ctx.range(seconds)
+    //   (range includes the current price; prices are kept for 2 hours, and both return null while the history is shorter)
     //   ctx.positions  this wallet's positions on ctx.market (id, side, stake, entry, openedMs, closing)
     //   ctx.params     the values from PARAM_* in .env, inside the bounds above
     //   ctx.memory     an object you may write to; it lasts as long as the process
