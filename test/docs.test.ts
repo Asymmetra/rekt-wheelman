@@ -29,6 +29,14 @@ test('README adds the MCP server with the installed command, which the npm packa
   }
 });
 
+test('README names a version only under Changes, and the newest entry there is the version of the package', () => {
+  const { version } = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
+  const [before, changes] = readme.split('\n## Changes\n');
+  assert.ok(changes, 'README has no Changes section');
+  assert.equal(/^- \*\*(\d+\.\d+\.\d+):\*\*/m.exec(changes)?.[1], version, 'add an entry for this version at the top of Changes');
+  assert.doesNotMatch(before!, /Status: *v?\d/, 'the status line must not name a version: it goes stale');
+});
+
 test('.env.example lists exactly the variables the code reads', () => {
   const code = readdirSync('src', { recursive: true }).filter((f) => String(f).endsWith('.ts')).map((f) => readFileSync(`src/${f}`, 'utf8')).join('\n');
   const read = new Set([...code.matchAll(/(?:get|num|usdc|url|from|address|keypair)\('([A-Z][A-Z0-9_]+)'(?:, '([A-Z][A-Z0-9_]+)')?|(?:process\.env|env)\.([A-Z][A-Z0-9_]+)/g)].flatMap((m) => [m[1], m[2], m[3]].filter((x) => x !== undefined && !x.startsWith('PARAM_'))));
