@@ -34,9 +34,9 @@ export interface Context {
   now: number;
   market: string;
   price: number;
-  /** The last price at or before `now - seconds`, or null while the history is shorter. */
+  /** The last price at or before `now - seconds`, or null while the history is shorter. Prices are kept for 2 hours. */
   priceAgo(seconds: number): number | null;
-  /** The lowest and highest price over the last `seconds`, or null while the history is shorter. */
+  /** The lowest and highest price over the last `seconds`, the current price included, or null while the history is shorter. */
   range(seconds: number): { low: number; high: number } | null;
   positions: Position[];
   params: Params;
